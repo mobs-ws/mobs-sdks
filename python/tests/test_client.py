@@ -174,7 +174,7 @@ def test_connect_asyncio_timeout_backs_off(monkeypatch):
 
 
 def test_version_is_0180():
-    assert mobs_ws.__version__ == "0.18.1"
+    assert mobs_ws.__version__ == "0.19.0"
     assert mobs_ws.MAX_GRANTS == 10
     assert "invalid_region" in mobs_ws.ERROR_CODES
     assert "unknown_platform" in mobs_ws.ERROR_CODES
@@ -287,3 +287,101 @@ def test_errors_and_cached_snapshot_and_grant_hello():
     assert client.held_icaos == ["KNYC", "KSFO", "KMIA", "KMDW", "KLAX"]
     assert client.platforms == ["polymarket_us"]
     assert client.seq is None
+
+
+# ---- 0.19.0: channels and the single-station REST helpers (server v0.79.0+) -------------------------
+
+
+def test_channel_name_and_urls():
+    assert mobs_ws.channel_name("metar", "KSEA") == "mobs.metar.ksea"
+    assert mobs_ws.channel_name("HF", "kord") == "mobs.hf.kord"
+    assert mobs_ws.channel_name("datis", "Polymarket-US") == "mobs.datis.polymarket-us"
+    with pytest.raises(ValueError):
+        mobs_ws.channel_name("radar", "KSEA")
+    assert mobs_ws.station_url("wss://mobs.ws/v1/ws/metar", "hf", "kord") == "https://mobs.ws/v1/hf/KORD"
+    assert mobs_ws.station_url("ws://127.0.0.1:9/v1/ws/metar", "metar", "KNYC") == "http://127.0.0.1:9/v1/metar/KNYC"
+    assert mobs_ws.platforms_url("wss://mobs.ws/v1/ws/metar") == "https://mobs.ws/v1/platforms"
+    assert mobs_ws.platforms_url("wss://mobs.ws", "Polymarket") == "https://mobs.ws/v1/platforms/polymarket"
+    for code in ("unknown_channel", "not_in_plan", "airport_limit", "unknown_platform"):
+        assert code in mobs_ws.ERROR_CODES
+    assert mobs_ws.CHANNEL_PLATFORMS == ("polymarket", "polymarket-us")
+
+
+def test_channels_are_restored_on_reconnect_in_the_first_body():
+    client = MetarClient(["KNYC"], token="t")
+    asyncio.run(client.subscribe_channels(["MOBS.HF.KORD", "mobs.metar.polymarket"]))
+    assert client.channels == ["mobs.hf.kord", "mobs.metar.polymarket"]
+    assert client.has_grants()  # resume rides on the post-connect subscribe, not the handshake
+    assert "since_seq" not in client.handshake_url()
+    client.seq, client.boot_id = 7, "b1"
+    first = client.reconnect_subscribe_bodies()[0]
+    assert first["channels"] == ["mobs.hf.kord", "mobs.metar.polymarket"]
+    assert first["icaos"] == ["KNYC"] and first["since_seq"] == 7 and first["boot_id"] == "b1"
+    asyncio.run(client.unsubscribe_channels(["mobs.hf.kord"]))
+    assert client.channels == ["mobs.metar.polymarket"]
+
+
+def test_subscription_updated_channels_are_held():
+    client = MetarClient([], token="t")
+    client.handle_frame({"type": "subscription_updated", "icaos": ["KSEA"], "channels": ["mobs.metar.ksea"]})
+    assert client.held_channels == ["mobs.metar.ksea"] and client.held_icaos == ["KSEA"]
+
+
+def _serve_once(status: int, body: dict):
+    import http.server
+    import json as _json
+    import threading
+
+    seen = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen["path"] = self.path
+            seen["auth"] = self.headers.get("Authorization")
+            raw = _json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.handle_request, daemon=True).start()
+    return server, seen
+
+
+def test_fetch_station_returns_the_body_and_raises_plan_errors():
+    ok = {"channel": "mobs.hf.kord", "icao": "KORD", "data": None, "attribution": {"official": False}}
+    server, seen = _serve_once(200, ok)
+    base = f"ws://127.0.0.1:{server.server_port}/v1/ws/metar"
+    assert mobs_ws.fetch_station(base, "tok", "hf", "kord") == ok
+    assert seen == {"path": "/v1/hf/KORD", "auth": "Bearer tok"}
+    server.server_close()
+    server, _ = _serve_once(403, {"error": "not_in_plan", "message": "D-ATIS isn't included in this plan"})
+    base = f"ws://127.0.0.1:{server.server_port}/v1/ws/metar"
+    with pytest.raises(mobs_ws.MobsHTTPError) as exc:
+        mobs_ws.fetch_station(base, "tok", "datis", "KLAX")
+    assert (exc.value.status, exc.value.code) == (403, "not_in_plan")
+    server.server_close()
+
+
+def test_fetch_platforms_sends_no_key():
+    server, seen = _serve_once(200, {"version": 1, "platforms": []})
+    base = f"wss://ignored"
+    body = mobs_ws.fetch_platforms(f"ws://127.0.0.1:{server.server_port}")
+    assert body["version"] == 1 and seen["path"] == "/v1/platforms" and seen["auth"] is None
+    server.server_close()
+
+
+def test_platform_channel_is_not_doubled_as_an_old_platform_grant():
+    client = MetarClient([], token="t")
+    asyncio.run(client.subscribe_channels(["mobs.metar.polymarket-us"]))
+    client.handle_frame({"type": "subscription_updated", "icaos": []})  # first frame opens the session
+    client.handle_frame({"type": "subscription_updated", "icaos": ["KNYC"], "channels": ["mobs.metar.polymarket-us"],
+                         "platforms": ["polymarket_us", "polymarket_com"]})
+    assert client.platforms == ["polymarket_com"]
+    bodies = client.reconnect_subscribe_bodies()
+    assert bodies[0]["channels"] == ["mobs.metar.polymarket-us"] and bodies[0]["platform"] == "polymarket_com"

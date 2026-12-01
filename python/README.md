@@ -3,7 +3,7 @@
 Official Python client for the MOBS `/v1/ws/metar` WebSocket (protocol 4).
 
 Requires Python 3.11+. `mobs-ws` 0.17.0+ for region and platform
-subscriptions, 0.18.0 for D-ATIS and feed notices (server v0.44.0+), 0.18.1 for the `amended` D-ATIS flag (server v0.46.0+). The only runtime dependency is `websockets`. HTTP backfill
+subscriptions, 0.18.0 for D-ATIS and feed notices (server v0.44.0+), 0.18.1 for the `amended` D-ATIS flag (server v0.46.0+), and 0.19.0 for named channels and the single-station REST helpers (server v0.79.0+). The only runtime dependency is `websockets`. HTTP backfill
 uses urllib from the standard library. Snapshot and resume are opt-in.
 The client applies `awc_confirmed` frames last-wins per (`icao`,
 `versions`), handles `station_late`, `station_recovered`, and `usage`
@@ -15,19 +15,23 @@ same outage. Snapshot frames are marked `cached`; they are merged into
 
 A change-only `filter`, parsed `delta`, a US `state`, a `bbox`, and a
 `platform` (`polymarket_com` or `polymarket_us`) are opt-in on a
-mid-session `subscribe`, not on the handshake query. A region or
-platform grant counts as one subscription; a socket may hold at most
-10 grants. `invalid_region`, `unknown_platform`, and `too_many_grants`
-are stored on `last_error`. On reconnect, the client passes `since_seq`
-and `boot_id` as before, and re-subscribes held grants. The first
-state, first bounding box, and first platform can be replayed; any
-extra grants of the same kind are restored by snapshot, not replay.
+mid-session `subscribe`, not on the handshake query. From 0.19.0, named
+channels such as `mobs.metar.ksea` or `mobs.hf.kord` are also mid-session
+only: call `subscribe_channels` / `unsubscribe_channels` (they can be
+queued before `run_forever`). A region or platform grant counts as one
+subscription; a socket may hold at most 10 grants. `invalid_region`,
+`unknown_platform`, `unknown_channel`, `not_in_plan`, `airport_limit`,
+and `too_many_grants` are stored on `last_error`. On reconnect, the
+client passes `since_seq` and `boot_id` as before, and re-subscribes held
+grants and held channels. The first state, first bounding box, and first
+platform can be replayed; any extra grants of the same kind are restored
+by snapshot, not replay.
 
 The API key is never embedded. Pass it to the constructor, or set
 `MOBS_TOKEN`.
 
 ```bash
-pip install "mobs-ws>=0.18.1"
+pip install "mobs-ws>=0.19.0"
 export MOBS_TOKEN=$MOBS_TOKEN
 ```
 
@@ -48,6 +52,7 @@ async def main():
     )
     # Mid-session: await client.subscribe(state="NY")
     # or await client.subscribe(bbox={"south":40.0,"west":-75.0,"north":41.5,"east":-73.0})
+    # Named channels (0.19.0): await client.subscribe_channels(["mobs.metar.ksea"])
     await client.run_forever()
 
 asyncio.run(main())
@@ -55,6 +60,36 @@ asyncio.run(main())
 
 ```bash
 python -m mobs_ws --airports KNYC,KLGA
+```
+
+## Named channels (0.19.0, server v0.79.0+)
+
+Channels go in a `subscribe` message, not in the handshake query. Free
+plans take `mobs.hf.{icao}` only (US catalog stations, 5 per account);
+Pro takes every product and the platform channels (`mobs.metar.polymarket`,
+`mobs.hf.polymarket-us`, and so on). `channel_name("metar", "KSEA")` builds
+`mobs.metar.ksea`. `fetch_station` calls `GET /v1/{metar|hf|datis}/{icao}`;
+`fetch_platforms` calls the public `GET /v1/platforms[/{name}]` and sends
+no key.
+
+```python
+import asyncio
+import os
+
+from mobs_ws import MetarClient
+
+async def main():
+    client = MetarClient(
+        [],
+        token=os.environ["MOBS_TOKEN"],
+        snapshot=True,
+        resume=True,
+        on_record=lambda rec: print(rec["icao"], rec["raw_metar"]),
+    )
+    await client.subscribe_channels(["mobs.metar.ksea"])
+    await client.run_forever()
+
+asyncio.run(main())
 ```
 
 ## D-ATIS and feed notices (0.18.0, server v0.44.0+)

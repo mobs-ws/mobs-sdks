@@ -20,6 +20,12 @@ exposed on last_error. Snapshot frames are marked cached. On
 reconnect, grants are re-subscribed with since_seq and boot_id so
 grant stations can be replayed (they cannot go on the handshake query).
 
+0.19.0 (server v0.79.0+, the Free/Pro plans): named channels
+``mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}`` with
+``subscribe_channels()`` / ``unsubscribe_channels()`` (restored on reconnect),
+``channel_name()``, the single-station REST helpers ``fetch_station()``
+(``/v1/{metar|hf|datis}/{icao}``) and ``fetch_platforms()``
+(``/v1/platforms``), and the plan error codes.
 0.18.1: ``DatisRecord.amended`` (server v0.46.0+) and ``DatisRecord.to_dict()``.
 0.18.0 (server v0.44.0+): per-station D-ATIS with ``datis=`` on the
 handshake or ``subscribe_datis()`` mid-session (the key needs the
@@ -62,8 +68,15 @@ ERROR_CODES = frozenset(
         "too_many_grants",
         "forbidden",
         "unavailable",
+        # 0.19.0 (server v0.79.0+): channels and the Free/Pro plans.
+        "unknown_channel",
+        "not_in_plan",
+        "airport_limit",
     }
 )
+CHANNEL_PRODUCTS = ("metar", "hf", "datis")
+CHANNEL_PLATFORMS = ("polymarket", "polymarket-us")
+_SLUG_FOR_CHANNEL = {"polymarket": "polymarket_com", "polymarket-us": "polymarket_us"}
 DATIS_TYPES = ("combined", "arr", "dep")
 DATIS_UNSUPPORTED = "server does not support D-ATIS"
 PING_EVERY_S = 20.0
@@ -281,6 +294,80 @@ def fetch_latest(url: str, token: str, airports: list[str]) -> list[dict]:
     return list(body.get("data") or [])
 
 
+def channel_name(product: str, target: str) -> str:
+    """``mobs.{product}.{icao|platform}``, lower case: channel_name("metar", "KSEA") == "mobs.metar.ksea"."""
+    product = str(product).lower()
+    if product not in CHANNEL_PRODUCTS:
+        raise ValueError(f"product must be one of {', '.join(CHANNEL_PRODUCTS)}")
+    target = str(target).strip().lower()
+    if not target:
+        raise ValueError("target must be an ICAO code or a platform name")
+    return f"mobs.{product}.{target}"
+
+
+def _http_base(base: str) -> tuple[str, str]:
+    parsed = urllib.parse.urlsplit(base)
+    return ("https" if parsed.scheme in {"wss", "https"} else "http"), parsed.netloc
+
+
+def station_url(base: str, product: str, icao: str) -> str:
+    """``/v1/{metar|hf|datis}/{icao}`` on the server behind ``base`` (a ws or http URL)."""
+    product = str(product).lower()
+    if product not in CHANNEL_PRODUCTS:
+        raise ValueError(f"product must be one of {', '.join(CHANNEL_PRODUCTS)}")
+    scheme, netloc = _http_base(base)
+    return urllib.parse.urlunsplit((scheme, netloc, f"/v1/{product}/{str(icao).upper()}", "", ""))
+
+
+def platforms_url(base: str, name: str | None = None) -> str:
+    scheme, netloc = _http_base(base)
+    path = "/v1/platforms" if name is None else f"/v1/platforms/{urllib.parse.quote(str(name).lower())}"
+    return urllib.parse.urlunsplit((scheme, netloc, path, "", ""))
+
+
+def _get_json(target: str, token: str | None) -> tuple[int, dict]:
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    request = urllib.request.Request(target, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status, json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode())
+        except (ValueError, OSError):
+            return exc.code, {}
+
+
+def fetch_station(url: str, token: str, product: str, icao: str) -> dict:
+    """GET /v1/{product}/{icao}: the whole body, ``{"channel", "icao", "data", ...}``.
+
+    ``data`` is null when the station has no report yet. Raises ``MobsHTTPError`` on any
+    non-200 answer (``code`` is the server's ``error``, e.g. ``not_in_plan`` or ``rate_limited``).
+    """
+    status, body = _get_json(station_url(url, product, icao), token)
+    if status != 200:
+        raise MobsHTTPError(status, body)
+    return body
+
+
+def fetch_platforms(url: str, name: str | None = None) -> dict:
+    """GET /v1/platforms (or /v1/platforms/{name}); public, no key. Raises ``MobsHTTPError``."""
+    status, body = _get_json(platforms_url(url, name), None)
+    if status != 200:
+        raise MobsHTTPError(status, body)
+    return body
+
+
+class MobsHTTPError(Exception):
+    """A non-200 REST answer. ``status``, ``code`` (the body's ``error``) and ``body``."""
+
+    def __init__(self, status: int, body: dict) -> None:
+        self.status = status
+        self.body = body if isinstance(body, dict) else {}
+        self.code = self.body.get("error")
+        super().__init__(f"HTTP {status}: {self.code or 'error'}: {self.body.get('message', '')}".rstrip(": "))
+
+
 def datis_latest_url(base: str, icaos: list[str]) -> str:
     return latest_url(base, icaos, "/v1/datis/latest")
 
@@ -365,6 +452,9 @@ class MetarClient:
         self.on_feed_notice = on_feed_notice
         self.held_datis_types: list[str] = []
         self._datis_types_pending = False
+        # 0.19.0: named channels asked for with subscribe_channels(), restored on reconnect.
+        self.channels: list[str] = []
+        self.held_channels: list[str] = []
         if state:
             self.states.append(str(state).upper())
         if bbox:
@@ -387,7 +477,7 @@ class MetarClient:
         )
 
     def has_grants(self) -> bool:
-        return bool(self.states or self.bboxes or self.platforms)
+        return bool(self.states or self.bboxes or self.platforms or self.channels)
 
     def handle_frame(self, message: dict) -> None:
         kind = message.get("type")
@@ -396,6 +486,8 @@ class MetarClient:
                 self.boot_id = message["boot_id"]
             if "icaos" in message and isinstance(message.get("icaos"), list):
                 self.held_icaos = [str(item).upper() for item in message["icaos"]]
+            if isinstance(message.get("channels"), list):
+                self.held_channels = [str(item) for item in message["channels"]]
             self._note_datis(message)
             if self._session_open:
                 self._remember_grants_from(message)
@@ -569,6 +661,8 @@ class MetarClient:
             boot_id=self.boot_id if self.resume else None,
             snapshot=True if self.snapshot else None,
         )
+        if self.channels:
+            first["channels"] = list(self.channels)
         bodies = [first]
         while states or bboxes or platforms:
             bodies.append(
@@ -600,7 +694,10 @@ class MetarClient:
                     bboxes.append({"south": south, "west": west, "north": north, "east": east})
         self.states = states
         self.bboxes = bboxes
-        self.platforms = [str(name).lower() for name in platforms]
+        # 0.19.0: a platform the server reports because of a metar platform channel stays a channel.
+        via_channel = {_SLUG_FOR_CHANNEL[c.rsplit(".", 1)[1]] for c in self.channels
+                       if c.startswith("mobs.metar.") and c.rsplit(".", 1)[1] in _SLUG_FOR_CHANNEL}
+        self.platforms = [str(name).lower() for name in platforms if str(name).lower() not in via_channel]
 
     def _remember_outgoing_grants(self, body: dict) -> None:
         if body.get("state"):
@@ -648,6 +745,29 @@ class MetarClient:
             if key not in {"state", "bbox", "platform"}:
                 body[key] = value
         await ws.send(json.dumps(body))
+
+    async def subscribe_channels(self, channels: list[str]) -> None:
+        """Subscribe named channels (``mobs.metar.ksea``, ``mobs.hf.kord``, ``mobs.metar.polymarket``).
+
+        Free plans take ``mobs.hf.{icao}`` only; Pro takes every product and the platform channels.
+        Refusals come back as ``error`` frames on ``last_error`` (``unknown_channel``,
+        ``unknown_platform``, ``not_in_plan``, ``airport_limit``)."""
+        names = [str(item).strip().lower() for item in channels]
+        for name in names:
+            if name not in self.channels:
+                self.channels.append(name)
+        ws = self._ws
+        if ws is None:
+            return
+        await ws.send(json.dumps({"action": "subscribe", "channels": names}))
+
+    async def unsubscribe_channels(self, channels: list[str]) -> None:
+        names = [str(item).strip().lower() for item in channels]
+        self.channels = [name for name in self.channels if name not in names]
+        ws = self._ws
+        if ws is None:
+            return
+        await ws.send(json.dumps({"action": "unsubscribe", "channels": names}))
 
     def _require_datis(self) -> None:
         if self.datis_supported is False:
