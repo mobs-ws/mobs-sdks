@@ -3,11 +3,6 @@
 // No runtime dependencies: uses the global WebSocket (browser and Node 22+).
 // The token comes only from the caller or the MOBS_TOKEN environment
 // variable. It is never embedded.
-// 0.19.0 (server v0.79.0+, the Free/Pro plans): named channels
-// mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us} with subscribeChannels()
-// / unsubscribeChannels() (restored on reconnect), channelName(), the
-// single-station REST helpers fetchStation() (/v1/{metar|hf|datis}/{icao}) and
-// fetchPlatforms() (/v1/platforms), and the plan error codes.
 // 0.18.1: the optional `amended` field on DatisRecord (server v0.46.0+) and
 // corrected record time notes.
 // 0.18.0 (server v0.44.0+): per-station D-ATIS (`datis` option or
@@ -29,14 +24,7 @@ export const ERROR_CODES = Object.freeze([
   "too_many_grants",
   "forbidden",
   "unavailable",
-  // 0.19.0 (server v0.79.0+): channels and the Free/Pro plans.
-  "unknown_channel",
-  "not_in_plan",
-  "airport_limit",
 ]);
-export const CHANNEL_PRODUCTS = Object.freeze(["metar", "hf", "datis"]);
-export const CHANNEL_PLATFORMS = Object.freeze(["polymarket", "polymarket-us"]);
-const SLUG_FOR_CHANNEL = {"polymarket": "polymarket_com", "polymarket-us": "polymarket_us"};
 export const DATIS_TYPES = Object.freeze(["combined", "arr", "dep"]);
 export const DATIS_UNSUPPORTED = "server does not support D-ATIS";
 export const PING_EVERY_MS = 20000;
@@ -188,66 +176,6 @@ export async function fetchLatest(wsUrl, token, airports) {
   }
 }
 
-export function channelName(product, target) {
-  const p = String(product).toLowerCase();
-  if (!CHANNEL_PRODUCTS.includes(p)) throw new Error("product must be one of " + CHANNEL_PRODUCTS.join(", "));
-  const t = String(target ?? "").trim().toLowerCase();
-  if (!t) throw new Error("target must be an ICAO code or a platform name");
-  return `mobs.${p}.${t}`;
-}
-
-function httpUrl(wsUrl, path) {
-  const url = new URL(wsUrl);
-  url.protocol = url.protocol === "wss:" || url.protocol === "https:" ? "https:" : "http:";
-  url.pathname = path;
-  url.search = "";
-  return url.toString();
-}
-
-export function stationUrl(wsUrl, product, icao) {
-  const p = String(product).toLowerCase();
-  if (!CHANNEL_PRODUCTS.includes(p)) throw new Error("product must be one of " + CHANNEL_PRODUCTS.join(", "));
-  return httpUrl(wsUrl, `/v1/${p}/${String(icao).toUpperCase()}`);
-}
-
-export function platformsUrl(wsUrl, name = null) {
-  return httpUrl(wsUrl, name == null ? "/v1/platforms" : "/v1/platforms/" + encodeURIComponent(String(name).toLowerCase()));
-}
-
-export class MobsHTTPError extends Error {
-  constructor(status, body) {
-    const b = body && typeof body === "object" ? body : {};
-    super(`HTTP ${status}: ${b.error || "error"}${b.message ? ": " + b.message : ""}`);
-    this.status = status;
-    this.code = b.error || null;
-    this.body = b;
-  }
-}
-
-async function getJson(target, token) {
-  const headers = token ? {Authorization: "Bearer " + token} : {};
-  const response = await fetch(target, {headers});
-  let body = {};
-  try {
-    body = await response.json();
-  } catch {
-    body = {};
-  }
-  if (response.status !== 200) throw new MobsHTTPError(response.status, body);
-  return body;
-}
-
-// GET /v1/{product}/{icao}: the whole body {channel, icao, data, ...}; data is null when the
-// station has no report yet. Throws MobsHTTPError on a non-200 (code: not_in_plan, rate_limited, ...).
-export async function fetchStation(wsUrl, token, product, icao) {
-  return getJson(stationUrl(wsUrl, product, icao), token);
-}
-
-// GET /v1/platforms or /v1/platforms/{name}: public, no key.
-export async function fetchPlatforms(wsUrl, name = null) {
-  return getJson(platformsUrl(wsUrl, name), null);
-}
-
 export function datisLatestUrl(wsUrl, icaos) {
   return latestUrl(wsUrl, icaos, "/v1/datis/latest");
 }
@@ -343,9 +271,6 @@ export class MetarClient {
     this.notices = [];
     this.onFeedNotice = onFeedNotice;
     this._datisTypesPending = false;
-    // 0.19.0: named channels asked for with subscribeChannels(), restored on reconnect.
-    this.channels = [];
-    this.heldChannels = [];
     this.fetchLatest = fetchLatest;
     this.fetchDatisLatest = fetchDatisLatest;
     if (state) this.states.push(String(state).toUpperCase());
@@ -365,14 +290,13 @@ export class MetarClient {
   }
 
   hasGrants() {
-    return this.states.length > 0 || this.bboxes.length > 0 || this.platforms.length > 0 || this.channels.length > 0;
+    return this.states.length > 0 || this.bboxes.length > 0 || this.platforms.length > 0;
   }
 
   handleFrame(message) {
     const kind = message && message.type;
     if (kind === "subscription_updated") {
       if (message.boot_id) this.bootId = message.boot_id;
-      if (Array.isArray(message.channels)) this.heldChannels = message.channels.map(String);
       if (Array.isArray(message.icaos)) {
         this.heldIcaos = message.icaos.map((item) => String(item).toUpperCase());
       }
@@ -557,7 +481,6 @@ export class MetarClient {
       boot_id: this.resume ? this.bootId : null,
       snapshot: this.snapshot ? true : null,
     });
-    if (this.channels.length) first.channels = this.channels.slice();
     const bodies = [first];
     while (states.length || bboxes.length || platforms.length) {
       bodies.push(this.subscribeBody(null, {
@@ -590,11 +513,7 @@ export class MetarClient {
     }
     this.states = states;
     this.bboxes = bboxes;
-    // 0.19.0: a platform the server reports because of a metar platform channel stays a channel.
-    const viaChannel = new Set(this.channels
-      .filter((c) => c.startsWith("mobs.metar.") && SLUG_FOR_CHANNEL[c.split(".").pop()])
-      .map((c) => SLUG_FOR_CHANNEL[c.split(".").pop()]));
-    this.platforms = platforms.map((name) => String(name).toLowerCase()).filter((name) => !viaChannel.has(name));
+    this.platforms = platforms.map((name) => String(name).toLowerCase());
   }
 
   _rememberOutgoingGrants(body) {
@@ -629,24 +548,6 @@ export class MetarClient {
       if (!["state", "bbox", "platform"].includes(key)) body[key] = value;
     }
     ws.send(JSON.stringify(body));
-  }
-
-  // Free plans take mobs.hf.{icao} only; Pro takes every product and the platform channels.
-  // Refusals arrive as error frames on lastError (unknown_channel, unknown_platform, not_in_plan, airport_limit).
-  subscribeChannels(channels) {
-    const names = channels.map((item) => String(item).trim().toLowerCase());
-    for (const name of names) if (!this.channels.includes(name)) this.channels.push(name);
-    const ws = this._ws;
-    if (!ws || ws.readyState !== 1) return;
-    ws.send(JSON.stringify({action: "subscribe", channels: names}));
-  }
-
-  unsubscribeChannels(channels) {
-    const names = channels.map((item) => String(item).trim().toLowerCase());
-    this.channels = this.channels.filter((name) => !names.includes(name));
-    const ws = this._ws;
-    if (!ws || ws.readyState !== 1) return;
-    ws.send(JSON.stringify({action: "unsubscribe", channels: names}));
   }
 
   _flushGrantResume() {

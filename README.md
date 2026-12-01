@@ -1,38 +1,129 @@
-# MOBS client SDKs
+# MOBS client SDK
 
-Official Python and JavaScript clients for the MOBS `/v1/ws/metar`
-WebSocket. Full documentation: https://docs.mobs.ws
+Official Python client for the MOBS `/v1/ws/metar` WebSocket.
+Full documentation: https://docs.mobs.ws/websocket
 
 | Language | Package | Install | Source |
 | --- | --- | --- | --- |
 | Python 3.11+ | [`mobs-ws`](https://pypi.org/project/mobs-ws/) | `pip install mobs-ws` | [`python/`](python/) |
-| JavaScript (Node 22+, browsers) | [`mobs-ws`](https://www.npmjs.com/package/mobs-ws) | `npm install mobs-ws` | [`js/`](js/) |
 
-Both clients speak **protocol 4** (snapshot, resume, `awc_confirmed`,
+The client speaks **protocol 4** (snapshot, resume, `awc_confirmed`,
 `station_late` / `station_recovered`, change-only `filter`, parsed `delta`,
-the `usage` frame, and — from 0.17.0 — US `state` / `bbox` region grants
-and `polymarket_com` / `polymarket_us` platform grants, and — from 0.18.0,
-with server v0.44.0+ — per-station D-ATIS (`new_datis_arrived`) and
-`feed_notice`, plus from 0.18.1 the `amended` D-ATIS flag (server v0.46.0+);
-see [CHANGELOG](CHANGELOG.md)). A grant counts
-as one subscription; a socket may hold at most 10. Snapshot frames are
-marked `cached`. On reconnect, the first state, first bounding box, and
+the `usage` frame, US `state` / `bbox` region grants, `polymarket_com` /
+`polymarket_us` platform grants, and — from 0.19.0 — named channels
+`mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}` and the
+single-station REST helpers). A grant counts as one subscription; a
+socket may hold at most 10. Snapshot frames are marked `cached`. On
+reconnect, held channels are restored in the first subscribe, along
+with `since_seq` / `boot_id`. The first state, first bounding box, and
 first platform are resumed so their stations can be replayed; any extra
-grants of the same kind are restored by snapshot, not replay. They
-ignore unknown frame types, so newer servers stay compatible. Your API
-key is never embedded: pass it in or set `MOBS_TOKEN`.
+grants of the same kind are restored by snapshot, not replay. Unknown
+frame types are ignored, so newer servers stay compatible. Your API key
+is never embedded: pass it in or set `MOBS_TOKEN`.
+
+The JavaScript package [`mobs-ws`](https://www.npmjs.com/package/mobs-ws)
+on npm is no longer maintained. Use the WebSocket API directly (examples
+below, and https://docs.mobs.ws/websocket). The last published JS release
+is 0.18.1; its source remains under [`js/`](js/) for existing installs.
+
+## Python
+
+See [`python/README.md`](python/README.md). Named channels need `mobs-ws` 0.19.0
+and server v0.79.0+.
+
+```bash
+pip install "mobs-ws>=0.19.0"
+export MOBS_TOKEN=$MOBS_TOKEN
+```
+
+```python
+import asyncio
+import os
+
+from mobs_ws import MetarClient
+
+async def main():
+    client = MetarClient(
+        [],
+        token=os.environ["MOBS_TOKEN"],
+        snapshot=True,
+        resume=True,
+        on_record=lambda rec: print(rec["icao"], rec["raw_metar"]),
+    )
+    await client.subscribe_channels(["mobs.metar.ksea"])
+    await client.run_forever()
+
+asyncio.run(main())
+```
+
+## Raw WebSocket (Node and the browser)
+
+Channels go in a `subscribe` message after the socket opens. They are not
+accepted in the handshake query. Non-browser clients send the API key in
+the `Authorization: Bearer` header. Browsers cannot set WebSocket headers,
+so they use `?token=` — that query parameter is for browsers only.
+
+### Node 22+ (global `WebSocket`)
+
+```javascript
+const key = process.env.MOBS_API_KEY;
+const ws = new WebSocket("wss://mobs.ws/v1/ws/metar", {
+  headers: { Authorization: `Bearer ${key}` },
+});
+
+ws.addEventListener("open", () => {
+  ws.send(JSON.stringify({ action: "subscribe", channels: ["mobs.metar.ksea"] }));
+});
+
+ws.addEventListener("message", (event) => {
+  const frame = JSON.parse(event.data);
+  if (frame.type === "new_metar_arrived") console.log(frame);
+});
+
+setInterval(() => {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ action: "ping" }));
+  }
+}, 20_000);
+```
+
+The same header form works with the [`ws`](https://www.npmjs.com/package/ws) package.
+
+### Browser
+
+```javascript
+// Browsers cannot set socket headers; use ?token= here only.
+const ws = new WebSocket(
+  `wss://mobs.ws/v1/ws/metar?token=${encodeURIComponent("YOUR_API_KEY")}`
+);
+
+ws.addEventListener("open", () => {
+  ws.send(JSON.stringify({ action: "subscribe", channels: ["mobs.metar.ksea"] }));
+});
+
+ws.addEventListener("message", (event) => {
+  const frame = JSON.parse(event.data);
+  if (frame.type === "new_metar_arrived") console.log(frame);
+});
+
+setInterval(() => {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ action: "ping" }));
+  }
+}, 20_000);
+```
 
 ## Releases
 
-Each package is released from GitHub Actions with no stored registry tokens:
+The Python package is released from GitHub Actions with no stored registry
+tokens. After this branch is merged to `main`, push an annotated tag
+`python-vX.Y.Z` (for 0.19.0: `python-v0.19.0`). That runs
+`.github/workflows/publish-python.yml` (PyPI Trusted Publishing). The tag
+version must match `python/pyproject.toml`, or the workflow stops before
+publishing.
 
-- Python: push a tag `python-vX.Y.Z` → `.github/workflows/publish-python.yml`
-  (PyPI Trusted Publishing).
-- JavaScript: push a tag `js-vX.Y.Z` → `.github/workflows/publish-js.yml`
-  (npm trusted publishing with provenance).
-
-The tag version must match the version in `python/pyproject.toml` or
-`js/package.json`, or the workflow stops before publishing.
+Do not push `js-v*` tags. The JavaScript package is frozen at 0.18.1, and
+`.github/workflows/publish-js.yml` will refuse any other version.
 
 ## License
 

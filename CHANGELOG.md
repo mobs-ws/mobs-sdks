@@ -1,14 +1,14 @@
 # Changelog
 
-Both packages (`mobs-ws` on PyPI and npm) share one version.
+The official client is the Python package `mobs-ws` on PyPI. The JavaScript package of the same name on npm is frozen at 0.18.1 and is no longer maintained.
 
-## 0.19.0 (unreleased)
+## 0.19.0 (unreleased, Python only)
 
-Needs server v0.79.0+ (the Free and Pro plans) for channels and the single-station paths. Everything from 0.18.x keeps working unchanged.
+Needs server v0.79.0+ (the Free and Pro plans) for channels and the single-station paths. Everything from 0.18.x keeps working unchanged. This release is not published to npm; `js/package.json` stays at 0.18.1.
 
-- **Channels:** `subscribe_channels` / `subscribeChannels` and `unsubscribe_channels` / `unsubscribeChannels` send `{"action": "subscribe"|"unsubscribe", "channels": [...]}` with names `mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}`. `channel_name` / `channelName` builds one. Held channels are restored on reconnect in the first subscribe (with `since_seq` / `boot_id`); `held_channels` / `heldChannels` mirror the server's `subscription_updated.channels`. A platform the server echoes in `platforms` because of a metar platform channel is not re-sent as an old `platform` grant.
+- **Channels:** `subscribe_channels` and `unsubscribe_channels` send `{"action": "subscribe"|"unsubscribe", "channels": [...]}` with names `mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}`. `channel_name` builds one. Held channels are restored on reconnect in the first subscribe (with `since_seq` / `boot_id`); `held_channels` mirrors the server's `subscription_updated.channels`. A platform the server echoes in `platforms` because of a metar platform channel is not re-sent as an old `platform` grant.
 - **Plans:** Free takes `mobs.hf.{icao}` (US stations, 5 per account) on 1 connection; Pro takes every product and the platform channels. Kalshi is not a channel (`unknown_platform`).
-- **REST:** `fetch_station` / `fetchStation` (`GET /v1/{metar|hf|datis}/{icao}`, the whole body; `data` is null when there is no report yet) and `fetch_platforms` / `fetchPlatforms` (`GET /v1/platforms[/{name}]`, public). Non-200 answers raise / throw `MobsHTTPError` with `status` and `code` (the body's `error`). `station_url` / `stationUrl` and `platforms_url` / `platformsUrl` build the URLs.
+- **REST:** `fetch_station` (`GET /v1/{metar|hf|datis}/{icao}`, the whole body; `data` is null when there is no report yet) and `fetch_platforms` (`GET /v1/platforms[/{name}]`, public). Non-200 answers raise `MobsHTTPError` with `status` and `code` (the body's `error`). `station_url` and `platforms_url` build the URLs.
 - **Error codes:** `ERROR_CODES` adds `unknown_channel`, `not_in_plan` and `airport_limit`. `CHANNEL_PRODUCTS` and `CHANNEL_PLATFORMS` are exported.
 
 ## 0.18.1 (unreleased)
