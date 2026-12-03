@@ -2,7 +2,17 @@
 
 The official client is the Python package `mobs-ws` on PyPI. The JavaScript package of the same name on npm is frozen at 0.18.1 and is no longer maintained.
 
-## 0.19.0 (unreleased, Python only)
+## 0.20.0 (unreleased, Python; JS 0.18.2 has the merge fix only)
+
+Works with any server 0.19.0 works with. CLI channels need a server with `mobs.cli.*` (v0.80.0+); `fields="trader"` needs the server's trader fields build (a server without it answers the handshake with HTTP 422).
+
+- **`latest` never goes back in time (fix):** `merge_record` / `newer_than` (and JS `mergeRecord`) compare `obs_time` first. A record with an older `obs_time` no longer replaces a newer one, live or not (a late COR or a national revision of an earlier report, a snapshot, a replay, or a `GET /v1/metar/latest` backfill); `on_record` is not called for it (`on_frame` still sees the frame). A later `obs_time` always wins. For the same `obs_time` the old rules hold (a different `versions` wins, then a different body, then live over cached), except that when both records carry an integer `revision` (trader fields) the higher one wins.
+- **CLI and kalshi channels:** `CHANNEL_PRODUCTS` adds `cli`; `CHANNEL_PLATFORMS` adds `kalshi`; `CLI_PLATFORMS` is `("kalshi", "polymarket-us")` and `channel_name("cli", "polymarket")` raises (there is no `mobs.cli.polymarket`). `KNOWN_PLATFORMS` adds `kalshi`, and a `mobs.metar.kalshi` channel echoed in `platforms` is not re-sent as a `platform` grant. `fetch_station(url, token, "cli", icao)` reads `GET /v1/cli/{icao}`.
+- **`new_cli_arrived`:** kept per (icao, `climate_date`) in `cli_latest` (`merge_cli`: a full-day report beats a preliminary one, then the later `issuance_time`; an identical snapshot copy is ignored) and passed to `on_cli`. CLI frames do not advance `seq` (they are never replayed). `held_cli` mirrors `subscription_updated.cli_icaos`. `issuance_type` `corrected` means the values changed from the first final for that date; a same-value re-issue stays `final`.
+- **`new_hfmetar_arrived`:** kept per icao in `hf_latest` (`merge_hf`, later `obs_time` wins) and passed to `on_hf`. Live only, no `seq`. `held_hf` mirrors `hfmetar_icaos`.
+- **Trader fields (opt-in):** `MetarClient(fields="trader")` adds `fields=trader` to the handshake (and to the resume backfill URL), so records carry `revision`, `supersedes`, `change`, `cor`, `type_confirmed`, `temp_src`, `temp_c_x10`, `temp_f`, `max_6h_c`, `min_6h_c`, `max_24h_c` and `min_24h_c`. `set_fields("trader" | None)` changes it mid-session; `held_fields` mirrors the server's echo. `handshake_url` and `latest_url` take `fields=`; anything other than `"trader"` or `None` raises `ValueError`. A revision is not always a correction: only `change == "cor"` is a COR. Without `fields`, the client sends exactly what 0.19.0 sent.
+
+## 0.19.0
 
 Needs server v0.79.0+ (the Free and Pro plans) for channels and the single-station paths. Everything from 0.18.x keeps working unchanged. This release is not published to npm; `js/package.json` stays at 0.18.1.
 

@@ -54,8 +54,24 @@ export function nextBackoff(delay, rand = Math.random) {
   return grown * (0.5 + rand());
 }
 
+function revisionOf(record) {
+  return Number.isInteger(record.revision) ? record.revision : null;
+}
+
+// 0.18.2: obs_time first. An older report never replaces a newer one, live or not (a late
+// COR or national revision of an earlier report, a snapshot, a replay or an HTTP backfill);
+// a later report always does. For the same obs_time a different versions wins (with the
+// trader fields on, a lower revision does not), then a different body, then live over cached.
 function newerThan(incoming, held) {
-  if (incoming.versions !== held.versions) return true;
+  const mine = typeof incoming.obs_time === "string" && incoming.obs_time ? incoming.obs_time : null;
+  const theirs = typeof held.obs_time === "string" && held.obs_time ? held.obs_time : null;
+  if (mine !== null && theirs !== null && mine !== theirs) return mine > theirs;
+  if (incoming.versions !== held.versions) {
+    const a = revisionOf(incoming);
+    const b = revisionOf(held);
+    if (a !== null && b !== null && a !== b) return a > b;
+    return true;
+  }
   if (
     incoming.icao !== held.icao ||
     incoming.obs_time !== held.obs_time ||

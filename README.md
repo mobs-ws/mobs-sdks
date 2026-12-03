@@ -12,7 +12,8 @@ The client speaks **protocol 4** (snapshot, resume, `awc_confirmed`,
 the `usage` frame, US `state` / `bbox` region grants, `polymarket_com` /
 `polymarket_us` platform grants, and — from 0.19.0 — named channels
 `mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}` and the
-single-station REST helpers). A grant counts as one subscription; a
+single-station REST helpers; from 0.20.0 also `mobs.cli.*`, the kalshi
+platform channels, HF frames and the opt-in trader fields). A grant counts as one subscription; a
 socket may hold at most 10. Snapshot frames are marked `cached`. On
 reconnect, held channels are restored in the first subscribe, along
 with `since_seq` / `boot_id`. The first state, first bounding box, and

@@ -20,6 +20,12 @@ exposed on last_error. Snapshot frames are marked cached. On
 reconnect, grants are re-subscribed with since_seq and boot_id so
 grant stations can be replayed (they cannot go on the handshake query).
 
+0.20.0: ``latest`` never goes back to an older ``obs_time`` (a late revision of an
+earlier report, a snapshot or an HTTP backfill no longer replaces a newer report);
+the CLI product (``mobs.cli.{icao|kalshi|polymarket-us}``, ``new_cli_arrived``,
+``on_cli``, ``cli_latest``), the kalshi platform channels, ``new_hfmetar_arrived``
+(``on_hf``, ``hf_latest``), and the opt-in trader fields (``fields="trader"``, server
+with the trader fields build).
 0.19.0 (server v0.79.0+, the Free/Pro plans): named channels
 ``mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}`` with
 ``subscribe_channels()`` / ``unsubscribe_channels()`` (restored on reconnect),
@@ -56,7 +62,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 DEFAULT_URL = "wss://mobs.ws/v1/ws/metar"
 MAX_GRANTS = 10
-KNOWN_PLATFORMS = frozenset({"polymarket_com", "polymarket_us"})
+KNOWN_PLATFORMS = frozenset({"kalshi", "polymarket_com", "polymarket_us"})
 ERROR_CODES = frozenset(
     {
         "invalid_airports",
@@ -74,9 +80,13 @@ ERROR_CODES = frozenset(
         "airport_limit",
     }
 )
-CHANNEL_PRODUCTS = ("metar", "hf", "datis")
-CHANNEL_PLATFORMS = ("polymarket", "polymarket-us")
-_SLUG_FOR_CHANNEL = {"polymarket": "polymarket_com", "polymarket-us": "polymarket_us"}
+CHANNEL_PRODUCTS = ("metar", "hf", "datis", "cli")
+CHANNEL_PLATFORMS = ("kalshi", "polymarket", "polymarket-us")
+# 0.20.0: mobs.cli.* exists for kalshi and polymarket-us only (there is no mobs.cli.polymarket).
+CLI_PLATFORMS = ("kalshi", "polymarket-us")
+_SLUG_FOR_CHANNEL = {"kalshi": "kalshi", "polymarket": "polymarket_com", "polymarket-us": "polymarket_us"}
+# 0.20.0: the opt-in trader fields (server: fields=trader). None leaves records as they were.
+FIELDS = ("trader",)
 DATIS_TYPES = ("combined", "arr", "dep")
 DATIS_UNSUPPORTED = "server does not support D-ATIS"
 PING_EVERY_S = 20.0
@@ -116,9 +126,33 @@ def connect_failure_code(exc: BaseException) -> int:
     return 1006
 
 
+def _obs_time(record: dict) -> str | None:
+    value = record.get("obs_time")
+    return value if isinstance(value, str) and value else None
+
+
+def _revision(record: dict) -> int | None:
+    value = record.get("revision")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def newer_than(incoming: dict, held: dict) -> bool:
-    """Live (or any newer versions / later body) wins over a cached or older record."""
+    """Should ``incoming`` replace ``held`` as the station's latest?
+
+    0.20.0: ``obs_time`` first. An older report never replaces a newer one, live or not (a
+    late COR or national revision of an earlier report, a snapshot, a replay or an HTTP
+    backfill); a later report always does. For the same ``obs_time``, a different
+    ``versions`` wins (with the trader fields on, a lower ``revision`` does not), then a
+    different body, then live over cached. Times are the server's ISO strings, which
+    sort as text.
+    """
+    mine, theirs = _obs_time(incoming), _obs_time(held)
+    if mine is not None and theirs is not None and mine != theirs:
+        return mine > theirs
     if incoming.get("versions") != held.get("versions"):
+        rev_in, rev_held = _revision(incoming), _revision(held)
+        if rev_in is not None and rev_held is not None and rev_in != rev_held:
+            return rev_in > rev_held
         return True
     if (incoming.get("icao"), incoming.get("obs_time"), incoming.get("raw_metar")) != (
         held.get("icao"),
@@ -154,6 +188,48 @@ def apply_awc_confirmed(latest: dict[str, dict], message: dict) -> dict:
     held["awc_confirmed"] = True
     held["awc_confirmed_at"] = message.get("awc_confirmed_at")
     return latest
+
+
+def cli_key(record: dict) -> tuple[str, str]:
+    return (str(record.get("icao") or "").upper(), str(record.get("climate_date") or ""))
+
+
+_CLI_RANK = {"preliminary": 0, "final": 1, "corrected": 1}
+
+
+def merge_cli(latest: dict[tuple[str, str], dict], record: dict) -> bool:
+    """Keep the newest CLI record per (icao, climate_date). Returns True when ``latest`` changed.
+
+    A full-day report (``final`` or ``corrected``) beats a ``preliminary`` one; between two of
+    the same kind the later ``issuance_time`` wins. An identical copy (the snapshot of a record
+    already held) is ignored. ``corrected`` means the values changed from the first final for
+    that date; a same-value re-issue stays ``final``.
+    """
+    key = cli_key(record)
+    if not key[0] or not key[1]:
+        return False
+    held = latest.get(key)
+    if held is not None:
+        if held == record:
+            return False
+        mine = (_CLI_RANK.get(str(record.get("issuance_type")), 0), str(record.get("issuance_time") or ""))
+        theirs = (_CLI_RANK.get(str(held.get("issuance_type")), 0), str(held.get("issuance_time") or ""))
+        if mine < theirs:
+            return False
+    latest[key] = dict(record)
+    return True
+
+
+def merge_hf(latest: dict[str, dict], record: dict) -> bool:
+    """Keep the newest HF reading per icao (later ``obs_time`` wins). Returns True when it changed."""
+    icao = str(record.get("icao") or "").upper()
+    if not icao:
+        return False
+    held = latest.get(icao)
+    if held is not None and str(record.get("obs_time") or "") <= str(held.get("obs_time") or ""):
+        return False
+    latest[icao] = dict(record)
+    return True
 
 
 @dataclass(frozen=True)
@@ -248,6 +324,15 @@ def merge_datis(latest: dict[tuple[str, str], dict], record: dict) -> bool:
     return True
 
 
+def _check_fields(fields: str | None) -> str | None:
+    if fields is None:
+        return None
+    value = str(fields).strip().lower()
+    if value not in FIELDS:
+        raise ValueError('fields must be "trader" or None')
+    return value
+
+
 def handshake_url(
     base: str,
     airports: list[str],
@@ -257,6 +342,7 @@ def handshake_url(
     boot_id: str | None = None,
     datis: list[str] | None = None,
     notices: bool = True,
+    fields: str | None = None,
 ) -> str:
     parsed = urllib.parse.urlsplit(base)
     params = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
@@ -265,6 +351,9 @@ def handshake_url(
         params["datis"] = ",".join(datis)
     if not notices:
         params["notices"] = "false"
+    fields = _check_fields(fields)
+    if fields:
+        params["fields"] = fields
     if snapshot:
         params["snapshot"] = "true"
     if since_seq is not None and boot_id:
@@ -274,16 +363,20 @@ def handshake_url(
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path or "/v1/ws/metar", query, ""))
 
 
-def latest_url(base: str, airports: list[str], path: str = "/v1/metar/latest") -> str:
+def latest_url(base: str, airports: list[str], path: str = "/v1/metar/latest", *, fields: str | None = None) -> str:
     parsed = urllib.parse.urlsplit(base)
     scheme = "https" if parsed.scheme in {"wss", "https"} else "http"
     netloc = parsed.netloc
-    query = urllib.parse.urlencode({"airports": ",".join(airports)})
+    params = {"airports": ",".join(airports)}
+    fields = _check_fields(fields)
+    if fields:
+        params["fields"] = fields
+    query = urllib.parse.urlencode(params)
     return urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
 
 
-def fetch_latest(url: str, token: str, airports: list[str]) -> list[dict]:
-    target = latest_url(url, airports)
+def fetch_latest(url: str, token: str, airports: list[str], *, fields: str | None = None) -> list[dict]:
+    target = latest_url(url, airports, fields=fields)
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     request = urllib.request.Request(target, headers=headers)
     try:
@@ -302,6 +395,8 @@ def channel_name(product: str, target: str) -> str:
     target = str(target).strip().lower()
     if not target:
         raise ValueError("target must be an ICAO code or a platform name")
+    if product == "cli" and target in CHANNEL_PLATFORMS and target not in CLI_PLATFORMS:
+        raise ValueError("there is no mobs.cli.polymarket; use mobs.cli.kalshi or mobs.cli.polymarket-us")
     return f"mobs.{product}.{target}"
 
 
@@ -415,6 +510,9 @@ class MetarClient:
         on_datis: Callable[[dict], Any] | None = None,
         notices: bool = True,
         on_feed_notice: Callable[[list[dict]], Any] | None = None,
+        on_cli: Callable[[dict], Any] | None = None,
+        on_hf: Callable[[dict], Any] | None = None,
+        fields: str | None = None,
     ) -> None:
         self.url = url
         self.token = resolve_token(token)
@@ -455,6 +553,15 @@ class MetarClient:
         # 0.19.0: named channels asked for with subscribe_channels(), restored on reconnect.
         self.channels: list[str] = []
         self.held_channels: list[str] = []
+        # 0.20.0: CLI and HF frames, and the opt-in trader fields.
+        self.on_cli = on_cli
+        self.on_hf = on_hf
+        self.cli_latest: dict[tuple[str, str], dict] = {}  # (icao, climate_date) -> newest CLI record
+        self.hf_latest: dict[str, dict] = {}  # icao -> newest HF reading
+        self.held_cli: list[str] = []
+        self.held_hf: list[str] = []
+        self.fields: str | None = _check_fields(fields)
+        self.held_fields: str | None = None
         if state:
             self.states.append(str(state).upper())
         if bbox:
@@ -474,6 +581,7 @@ class MetarClient:
             boot_id=self.boot_id if use_resume else None,
             datis=self.datis,
             notices=self.notices_enabled,
+            fields=self.fields,
         )
 
     def has_grants(self) -> bool:
@@ -488,6 +596,9 @@ class MetarClient:
                 self.held_icaos = [str(item).upper() for item in message["icaos"]]
             if isinstance(message.get("channels"), list):
                 self.held_channels = [str(item) for item in message["channels"]]
+            self.held_cli = [str(item).upper() for item in message.get("cli_icaos") or []]
+            self.held_hf = [str(item).upper() for item in message.get("hfmetar_icaos") or []]
+            self.held_fields = message.get("fields") if isinstance(message.get("fields"), str) else None
             self._note_datis(message)
             if self._session_open:
                 self._remember_grants_from(message)
@@ -502,7 +613,7 @@ class MetarClient:
                 # The server knows D-ATIS but refused it (no datis scope, or the product is off).
                 self.datis_supported = None
         elif kind == "resume":
-            self._apply_resume(self.fetch_latest(self.url, self.token, self.held_icaos or self.airports))
+            self._apply_resume(self._fetch_rows(self.held_icaos or self.airports))
             if message.get("datis_fallback") and self.held_datis:
                 self._apply_datis(self.fetch_datis_latest(self.url, self.token, self.held_datis))
         elif kind == "new_datis_arrived":
@@ -522,6 +633,16 @@ class MetarClient:
                 self._emit(rec.get("icao"), before)
             if (live or replayed) and message.get("seq") is not None:
                 self._advance_seq(message["seq"])
+        elif kind == "new_cli_arrived":
+            # CLI frames carry the server's current seq but are never replayed: do not advance seq.
+            rec = message.get("data")
+            if isinstance(rec, dict) and merge_cli(self.cli_latest, rec) and self.on_cli is not None:
+                self.on_cli(self.cli_latest[cli_key(rec)])
+        elif kind == "new_hfmetar_arrived":
+            # Live only, no seq.
+            rec = message.get("data")
+            if isinstance(rec, dict) and merge_hf(self.hf_latest, rec) and self.on_hf is not None:
+                self.on_hf(self.hf_latest[str(rec.get("icao") or "").upper()])
         elif kind == "awc_confirmed":
             if message.get("seq") is not None:
                 self._advance_seq(message["seq"])
@@ -578,6 +699,11 @@ class MetarClient:
                 if self.on_datis is not None:
                     self.on_datis(self.datis_latest[datis_key(rec)])
 
+    def _fetch_rows(self, airports: list[str]) -> list[dict]:
+        if self.fields:
+            return self.fetch_latest(self.url, self.token, airports, fields=self.fields)
+        return self.fetch_latest(self.url, self.token, airports)
+
     def _apply_resume(self, rows: list[dict]) -> None:
         for rec in rows:
             before = self.latest.get(rec.get("icao") or "")
@@ -586,7 +712,7 @@ class MetarClient:
 
     async def _handle_message(self, message: dict) -> None:
         if message.get("type") == "resume":
-            rows = await asyncio.to_thread(self.fetch_latest, self.url, self.token, self.held_icaos or self.airports)
+            rows = await asyncio.to_thread(self._fetch_rows, self.held_icaos or self.airports)
             self._apply_resume(rows)
             if message.get("datis_fallback") and self.held_datis:
                 datis_rows = await asyncio.to_thread(self.fetch_datis_latest, self.url, self.token, self.held_datis)
@@ -805,6 +931,17 @@ class MetarClient:
         if ws is None:
             return
         await ws.send(json.dumps({"action": "unsubscribe", "datis": sorted(codes)}))
+
+    async def set_fields(self, fields: str | None) -> None:
+        """Turn the trader fields on (``"trader"``) or off (``None``) for this socket and later reconnects.
+
+        Sends ``{"action": "subscribe", "fields": ...}``; the server echoes ``fields`` on
+        ``subscription_updated`` (``held_fields``). Records already in ``latest`` keep their shape.
+        """
+        self.fields = _check_fields(fields)
+        ws = self._ws
+        if ws is not None:
+            await ws.send(json.dumps({"action": "subscribe", "fields": self.fields}))
 
     async def set_notices(self, enabled: bool) -> None:
         """Turn ``feed_notice`` frames on or off for this socket (and later reconnects)."""

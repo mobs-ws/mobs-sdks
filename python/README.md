@@ -3,7 +3,7 @@
 Official Python client for the MOBS `/v1/ws/metar` WebSocket (protocol 4).
 
 Requires Python 3.11+. `mobs-ws` 0.17.0+ for region and platform
-subscriptions, 0.18.0 for D-ATIS and feed notices (server v0.44.0+), 0.18.1 for the `amended` D-ATIS flag (server v0.46.0+), and 0.19.0 for named channels and the single-station REST helpers (server v0.79.0+). The only runtime dependency is `websockets`. HTTP backfill
+subscriptions, 0.18.0 for D-ATIS and feed notices (server v0.44.0+), 0.18.1 for the `amended` D-ATIS flag (server v0.46.0+), 0.19.0 for named channels and the single-station REST helpers (server v0.79.0+), and 0.20.0 for CLI / kalshi channels, HF frames, the trader fields and the merge fix. The only runtime dependency is `websockets`. HTTP backfill
 uses urllib from the standard library. Snapshot and resume are opt-in.
 The client applies `awc_confirmed` frames last-wins per (`icao`,
 `versions`), handles `station_late`, `station_recovered`, and `usage`
@@ -61,6 +61,21 @@ asyncio.run(main())
 ```bash
 python -m mobs_ws --airports KNYC,KLGA
 ```
+
+## CLI, kalshi, HF and trader fields (0.20.0)
+
+- `mobs.cli.{icao|kalshi|polymarket-us}` (Pro; there is no `mobs.cli.polymarket`) and the
+  kalshi platform channels (`mobs.metar.kalshi`, …). `new_cli_arrived` records are kept per
+  (icao, `climate_date`) in `cli_latest` and passed to `on_cli`. `issuance_type` is
+  `preliminary`, `final`, or `corrected` (the values changed from the first final for that
+  date; a same-value re-issue stays `final`).
+- `new_hfmetar_arrived` readings are kept per icao in `hf_latest` and passed to `on_hf`.
+- `MetarClient(..., fields="trader")` (or `await client.set_fields("trader")`) asks the
+  server for the trader fields on every record: `revision`, `supersedes`, `change`, `cor`,
+  `type_confirmed`, `temp_src`, `temp_c_x10`, `temp_f`, `max_6h_c`, `min_6h_c`, `max_24h_c`,
+  `min_24h_c`. A revision is not always a correction: only `change == "cor"` is a COR.
+- `latest` never goes back to an older `obs_time`: a late revision of an earlier report, a
+  snapshot or a backfill does not replace a newer report.
 
 ## Named channels (0.19.0, server v0.79.0+)
 

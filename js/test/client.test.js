@@ -93,11 +93,11 @@ test("late alerts are tracked per outage and cleared on recovery", () => {
   assert.equal(client.seq, 12);
 });
 
-test("version is 0.18.1 and new error codes are exported", async () => {
+test("version is 0.18.2 and new error codes are exported", async () => {
   const { readFileSync } = await import("node:fs");
   const { MAX_GRANTS, ERROR_CODES, KNOWN_PLATFORMS } = await import("../src/index.js");
   const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  assert.equal(pkg.version, "0.18.1");
+  assert.equal(pkg.version, "0.18.2");
   assert.ok(ERROR_CODES.includes("forbidden"));
   assert.ok(ERROR_CODES.includes("unavailable"));
   assert.equal(MAX_GRANTS, 10);
@@ -206,4 +206,28 @@ test("cached snapshots merge without advancing seq; errors are recorded", () => 
   assert.deepEqual(client.heldIcaos, ["KNYC", "KSFO", "KMIA", "KMDW", "KLAX"]);
   assert.deepEqual(client.platforms, ["polymarket_us"]);
   assert.equal(client.seq, null);
+});
+
+test("0.18.2: mergeRecord never goes back to an older obs_time", () => {
+  const T1 = "2026-12-02T13:51:00+00:00";
+  const T2 = "2026-12-02T14:51:00+00:00";
+  const latest = {};
+  mergeRecord(latest, {icao: "KNYC", versions: T2 + "/METAR/0", obs_time: T2, raw_metar: "B"}, true);
+  // A live COR of the earlier report, then a snapshot and a backfill of it: all ignored.
+  mergeRecord(latest, {icao: "KNYC", versions: T1 + "/METAR/1", obs_time: T1, raw_metar: "A COR"}, true);
+  mergeRecord(latest, {icao: "KNYC", versions: T1 + "/METAR/0", obs_time: T1, raw_metar: "A"}, false);
+  assert.equal(latest.KNYC.obs_time, T2);
+  // A later report wins even from a backfill.
+  const T3 = "2026-12-02T15:51:00+00:00";
+  mergeRecord(latest, {icao: "KNYC", versions: T3 + "/METAR/0", obs_time: T3, raw_metar: "C"}, false);
+  assert.equal(latest.KNYC.obs_time, T3);
+  // Same obs_time: a missed revision from a backfill still replaces; revision order is used when both carry it.
+  mergeRecord(latest, {icao: "KNYC", versions: "v1", obs_time: T3, raw_metar: "C2"}, false);
+  assert.equal(latest.KNYC.raw_metar, "C2");
+  mergeRecord(latest, {icao: "KNYC", versions: "r2", obs_time: T3, raw_metar: "C3", revision: 2}, true);
+  mergeRecord(latest, {icao: "KNYC", versions: "r1", obs_time: T3, raw_metar: "C1", revision: 1}, false);
+  assert.equal(latest.KNYC.raw_metar, "C3");
+  // Same copy cached after live keeps the live flag.
+  mergeRecord(latest, {icao: "KNYC", versions: "r2", obs_time: T3, raw_metar: "C3", revision: 2}, false);
+  assert.equal(latest.KNYC._live, true);
 });

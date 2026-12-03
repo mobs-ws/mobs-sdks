@@ -9,7 +9,8 @@ The official client is the Python package
 [`mobs-ws`](https://pypi.org/project/mobs-ws/) (`pip install mobs-ws`,
 Python 3.11+). Source for this frozen 0.18.1 JS tree stays in this
 directory for existing installs; it is not updated for server v0.79.0
-channels.
+channels. The source is at 0.18.2 (not published): one fix, `mergeRecord`
+never replaces a newer report with an older `obs_time`.
 
 Connect to `wss://mobs.ws/v1/ws/metar`. Send the API key in the
 `Authorization: Bearer` header from Node, or as `?token=` from a browser
