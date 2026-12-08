@@ -20,6 +20,13 @@ exposed on last_error. Snapshot frames are marked cached. On
 reconnect, grants are re-subscribed with since_seq and boot_id so
 grant stations can be replayed (they cannot go on the handshake query).
 
+0.20.0 (server v0.83+, Plans v2; not released yet): a 409 ``platform_not_selected`` handshake refusal
+stops the client (``last_refusal``, ``last_error``), 429/503 refusals back off and honour ``Retry-After``,
+``kalshi`` is a platform channel and ``cli`` a product, the v2 error codes, ``platform_slug()`` /
+``platform_name()``, an ``awc_confirmed`` copy beats an unconfirmed one for the same ``versions`` (then the
+later frame), print classification fields (``print_class``, ``platforms_class``) are kept and read with
+``is_settlement_print()`` / ``qualifier()`` (guidance only), and the opt-in early book
+(``early=True``, ``early_latest``, ``on_early``).
 0.19.0 (server v0.79.0+, the Free/Pro plans): named channels
 ``mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}`` with
 ``subscribe_channels()`` / ``unsubscribe_channels()`` (restored on reconnect),
@@ -56,7 +63,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 DEFAULT_URL = "wss://mobs.ws/v1/ws/metar"
 MAX_GRANTS = 10
-KNOWN_PLATFORMS = frozenset({"polymarket_com", "polymarket_us"})
+KNOWN_PLATFORMS = frozenset({"kalshi", "polymarket_com", "polymarket_us"})
 ERROR_CODES = frozenset(
     {
         "invalid_airports",
@@ -72,11 +79,20 @@ ERROR_CODES = frozenset(
         "unknown_channel",
         "not_in_plan",
         "airport_limit",
+        # 0.20.0 (Plans v2): a Sandbox key's 30-second service is off; no platform chosen yet.
+        "lag_unavailable",
+        "platform_not_selected",
     }
 )
-CHANNEL_PRODUCTS = ("metar", "hf", "datis")
-CHANNEL_PLATFORMS = ("polymarket", "polymarket-us")
-_SLUG_FOR_CHANNEL = {"polymarket": "polymarket_com", "polymarket-us": "polymarket_us"}
+CHANNEL_PRODUCTS = ("metar", "hf", "datis", "cli")
+CHANNEL_PLATFORMS = ("kalshi", "polymarket", "polymarket-us")
+_SLUG_FOR_CHANNEL = {"kalshi": "kalshi", "polymarket": "polymarket_com", "polymarket-us": "polymarket_us"}
+_NAME_FOR_SLUG = {slug: name for name, slug in _SLUG_FOR_CHANNEL.items()}
+# Close codes this client makes up for a refused handshake (not real WebSocket close codes).
+CLOSE_AUTH = 4403  # 401/403: the key is not accepted. Stop.
+CLOSE_PLATFORM_NOT_SELECTED = 4409  # 409: the account has no platform yet. Stop.
+# A server's Retry-After above this is clamped (seconds).
+MAX_RETRY_AFTER_S = 300.0
 DATIS_TYPES = ("combined", "arr", "dep")
 DATIS_UNSUPPORTED = "server does not support D-ATIS"
 PING_EVERY_S = 20.0
@@ -101,7 +117,7 @@ def next_backoff(delay: float, *, rand: Callable[[], float] = random.random) -> 
 
 
 def should_retry(code: int | None) -> bool:
-    return code != 4403
+    return code not in (CLOSE_AUTH, CLOSE_PLATFORM_NOT_SELECTED)
 
 
 def _invalid_status_code(exc: InvalidStatus) -> int | None:
@@ -110,15 +126,135 @@ def _invalid_status_code(exc: InvalidStatus) -> int | None:
 
 
 def connect_failure_code(exc: BaseException) -> int:
-    """Map a failed connect to a close code: 401/403 -> 4403 (stop), else 1006."""
-    if isinstance(exc, InvalidStatus) and _invalid_status_code(exc) in {401, 403}:
-        return 4403
+    """Map a failed connect to a close code: 401/403 -> 4403 (stop), 409 -> 4409 (stop, 0.20.0:
+    ``platform_not_selected`` does not clear until the account picks a platform), else 1006 (retry)."""
+    if isinstance(exc, InvalidStatus):
+        status = _invalid_status_code(exc)
+        if status in {401, 403}:
+            return CLOSE_AUTH
+        if status == 409:
+            return CLOSE_PLATFORM_NOT_SELECTED
     return 1006
 
 
+def parse_retry_after(value: Any) -> float | None:
+    """Seconds from a ``Retry-After`` header or ``retry_after_s`` body value; None when absent or unusable.
+
+    Only the seconds form is read (the server sends seconds); an HTTP date gives None. Clamped to
+    ``MAX_RETRY_AFTER_S``."""
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if seconds != seconds or seconds < 0:  # NaN or negative
+        return None
+    return min(seconds, MAX_RETRY_AFTER_S)
+
+
+def refusal_info(exc: BaseException) -> dict | None:
+    """What a refused handshake said: ``{"status", "code", "message", "retry_after_s", "body"}``, or None
+    when ``exc`` is not an HTTP refusal. ``retry_after_s`` is the ``Retry-After`` header, else the body's
+    ``retry_after_s`` (both seconds)."""
+    if not isinstance(exc, InvalidStatus):
+        return None
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        return None
+    body: dict = {}
+    try:
+        parsed = json.loads(getattr(response, "body", b"") or b"{}")
+        if isinstance(parsed, dict):
+            body = parsed
+    except (ValueError, TypeError):
+        pass
+    headers = getattr(response, "headers", None)
+    header = headers.get("Retry-After") if headers is not None else None
+    retry = parse_retry_after(header)
+    if retry is None:
+        retry = parse_retry_after(body.get("retry_after_s"))
+    return {"status": status, "code": body.get("error"), "message": body.get("message"),
+            "retry_after_s": retry, "body": body}
+
+
+def retry_wait(base: float, refusal: dict | None) -> float:
+    """The wait before the next attempt: the jittered backoff ``base``, but never less than the server's
+    ``Retry-After`` after a 429 or 503 handshake refusal."""
+    if refusal and refusal.get("status") in (429, 503) and refusal.get("retry_after_s"):
+        return max(base, float(refusal["retry_after_s"]))
+    return base
+
+
+def platform_slug(name: str) -> str:
+    """The grant slug for a platform channel name or a slug: ``platform_slug("polymarket") ==
+    "polymarket_com"``, ``"polymarket-us"`` -> ``"polymarket_us"``, ``"kalshi"`` -> ``"kalshi"``.
+    Raises ValueError for anything else."""
+    key = str(name).strip().lower()
+    if key in _SLUG_FOR_CHANNEL:
+        return _SLUG_FOR_CHANNEL[key]
+    if key in _NAME_FOR_SLUG:
+        return key
+    if key.replace("_", "-") in _SLUG_FOR_CHANNEL:
+        return _SLUG_FOR_CHANNEL[key.replace("_", "-")]
+    raise ValueError(f"unknown platform {name!r}; use one of {', '.join(CHANNEL_PLATFORMS)}")
+
+
+def platform_name(slug: str) -> str:
+    """The channel (and ``platforms_class``) name for a slug or name: ``platform_name("polymarket_com") ==
+    "polymarket"``. Raises ValueError for anything else."""
+    return _NAME_FOR_SLUG[platform_slug(slug)]
+
+
+def platform_entry(record: dict | None, platform: str) -> dict | None:
+    """The record's ``platforms_class`` entry for one platform, or None (no classification on the record, a
+    platform the key is not entitled to, or an unknown platform name)."""
+    if not isinstance(record, dict):
+        return None
+    table = record.get("platforms_class")
+    if not isinstance(table, dict):
+        return None
+    try:
+        entry = table.get(platform_name(platform))
+    except ValueError:
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def is_settlement_print(record: dict | None, platform: str) -> bool | None:
+    """``platforms_class[platform].settlement_print``: True when, by MOBS's reading of the platform's own
+    published rules, this is the print that platform resolves on; False when it is not; None when the record
+    has no classification for that platform (print classification is off for the key, or the key does not
+    cover the platform). Guidance only: MOBS is not a platform's source and is unaffiliated with it, and the
+    platform's own resolution is final."""
+    entry = platform_entry(record, platform)
+    if entry is None or not isinstance(entry.get("settlement_print"), bool):
+        return None
+    return entry["settlement_print"]
+
+
+def qualifier(record: dict | None, platform: str) -> str | None:
+    """The reason on a false ``platforms_class`` entry (``speci``, ``no_temp``, ``after_cutoff`` or
+    ``awaiting_awc``), or None when there is none."""
+    entry = platform_entry(record, platform)
+    value = entry.get("qualifier") if entry else None
+    return value if isinstance(value, str) else None
+
+
 def newer_than(incoming: dict, held: dict) -> bool:
-    """Live (or any newer versions / later body) wins over a cached or older record."""
+    """Whether ``incoming`` replaces ``held`` (0.20.0).
+
+    A different ``versions`` is a new record. For the same ``versions``: a copy with ``awc_confirmed: true``
+    beats one without it (never the other way round), then the later frame wins. A cached frame (snapshot,
+    resume refetch) never replaces a live one, and a later live frame replaces an earlier live one: a second
+    ``new_metar_arrived`` with the same ``versions`` is an update (print classification adds the AWC copy
+    after ``awc_confirmed``)."""
     if incoming.get("versions") != held.get("versions"):
+        return True
+    incoming_confirmed = incoming.get("awc_confirmed") is True
+    held_confirmed = held.get("awc_confirmed") is True
+    if held_confirmed and not incoming_confirmed:
+        return False
+    if incoming_confirmed and not held_confirmed:
         return True
     if (incoming.get("icao"), incoming.get("obs_time"), incoming.get("raw_metar")) != (
         held.get("icao"),
@@ -126,7 +262,7 @@ def newer_than(incoming: dict, held: dict) -> bool:
         held.get("raw_metar"),
     ):
         return True
-    return incoming.get("_live", False) and not held.get("_live", False)
+    return incoming.get("_live", False)
 
 
 def merge_record(latest: dict[str, dict], record: dict, *, live: bool = False) -> dict:
@@ -153,6 +289,10 @@ def apply_awc_confirmed(latest: dict[str, dict], message: dict) -> dict:
         return latest
     held["awc_confirmed"] = True
     held["awc_confirmed_at"] = message.get("awc_confirmed_at")
+    # 0.20.0: print classification fields, if the confirm frame carries them, update the held record.
+    for key in ("print_class", "platforms_class"):
+        if key in message:
+            held[key] = message[key]
     return latest
 
 
@@ -171,6 +311,10 @@ class DatisRecord:
     ``amended`` (0.18.1, server v0.46.0+): True when the letter changed under the same
     ``issued_at`` as the station's held bulletin for that type (a real amendment,
     ``revision`` 0). The server omits the field otherwise; it reads as False here.
+
+    ``print_class`` and ``platforms_class`` (0.20.0) are present only while print classification is on for the
+    key: ``print_class`` is ``"datis"`` and ``platforms_class`` has one ``{"settlement_print": false}`` entry per
+    entitled platform that lists the station (guidance only). Both read as None when absent.
     """
 
     icao: str
@@ -185,6 +329,8 @@ class DatisRecord:
     revision: int
     versions: str
     amended: bool = False
+    print_class: str | None = None
+    platforms_class: dict | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "DatisRecord":
@@ -201,6 +347,8 @@ class DatisRecord:
             revision=int(data.get("revision") or 0),
             versions=str(data.get("versions") or ""),
             amended=data.get("amended") is True,
+            print_class=data.get("print_class") if isinstance(data.get("print_class"), str) else None,
+            platforms_class=dict(data["platforms_class"]) if isinstance(data.get("platforms_class"), dict) else None,
         )
 
     def to_dict(self) -> dict:
@@ -220,6 +368,10 @@ class DatisRecord:
         }
         if self.amended:
             out["amended"] = True
+        if self.print_class is not None:
+            out["print_class"] = self.print_class
+        if self.platforms_class is not None:
+            out["platforms_class"] = dict(self.platforms_class)
         return out
 
 
@@ -257,6 +409,7 @@ def handshake_url(
     boot_id: str | None = None,
     datis: list[str] | None = None,
     notices: bool = True,
+    early: bool = False,
 ) -> str:
     parsed = urllib.parse.urlsplit(base)
     params = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
@@ -265,6 +418,8 @@ def handshake_url(
         params["datis"] = ",".join(datis)
     if not notices:
         params["notices"] = "false"
+    if early:
+        params["early"] = "experimental"
     if snapshot:
         params["snapshot"] = "true"
     if since_seq is not None and boot_id:
@@ -391,6 +546,39 @@ def _outage_key(message: dict) -> str:
     return str(message.get("outage_id") or message.get("icao") or "")
 
 
+def merge_early(early: dict[str, dict], record: dict) -> bool:
+    """Keep the newest experimental early print per icao (0.20.0). Returns True when ``early`` changed.
+
+    An early print never goes into ``latest`` and is never an official record: it is a labeled copy from a
+    national source, before AWC shows the report. A print for an older ``obs_time`` than the held one, or an
+    identical ``early_versions``, is ignored; otherwise the later frame wins (including one with
+    ``supersedes_early``)."""
+    icao = str(record.get("icao") or "").upper()
+    if not icao:
+        return False
+    held = early.get(icao)
+    if held is not None:
+        if record.get("early_versions") == held.get("early_versions"):
+            return False
+        if str(record.get("obs_time") or "") < str(held.get("obs_time") or ""):
+            return False
+    early[icao] = dict(record)
+    return True
+
+
+def drop_early_for(early: dict[str, dict], official: dict) -> bool:
+    """Remove the held early print for an official record of the same station and ``obs_time`` or later
+    (the report AWC shows replaces the early copy). Returns True when one was removed."""
+    icao = str(official.get("icao") or "").upper()
+    held = early.get(icao)
+    if held is None:
+        return False
+    if str(official.get("obs_time") or "") >= str(held.get("obs_time") or ""):
+        del early[icao]
+        return True
+    return False
+
+
 class MetarClient:
     """Reconnecting client for /v1/ws/metar."""
 
@@ -415,6 +603,8 @@ class MetarClient:
         on_datis: Callable[[dict], Any] | None = None,
         notices: bool = True,
         on_feed_notice: Callable[[list[dict]], Any] | None = None,
+        early: bool = False,
+        on_early: Callable[[dict], Any] | None = None,
     ) -> None:
         self.url = url
         self.token = resolve_token(token)
@@ -452,6 +642,13 @@ class MetarClient:
         self.on_feed_notice = on_feed_notice
         self.held_datis_types: list[str] = []
         self._datis_types_pending = False
+        # 0.20.0: handshake refusals, and the opt-in experimental early book (Platform and Pro, when the
+        # server has early prints on). Early prints never enter ``latest``.
+        self.last_refusal: dict | None = None
+        self.early_enabled = bool(early)
+        self.early_on = False  # what the server last echoed on subscription_updated
+        self.early_latest: dict[str, dict] = {}
+        self.on_early = on_early
         # 0.19.0: named channels asked for with subscribe_channels(), restored on reconnect.
         self.channels: list[str] = []
         self.held_channels: list[str] = []
@@ -474,6 +671,7 @@ class MetarClient:
             boot_id=self.boot_id if use_resume else None,
             datis=self.datis,
             notices=self.notices_enabled,
+            early=self.early_enabled,
         )
 
     def has_grants(self) -> bool:
@@ -488,6 +686,9 @@ class MetarClient:
                 self.held_icaos = [str(item).upper() for item in message["icaos"]]
             if isinstance(message.get("channels"), list):
                 self.held_channels = [str(item) for item in message["channels"]]
+            self.early_on = message.get("early") == "experimental"
+            if not self.early_on:
+                self.early_latest.clear()
             self._note_datis(message)
             if self._session_open:
                 self._remember_grants_from(message)
@@ -519,8 +720,15 @@ class MetarClient:
             for rec in message.get("data") or []:
                 before = self.latest.get(rec.get("icao") or "")
                 merge_record(self.latest, rec, live=live)
+                drop_early_for(self.early_latest, rec)
                 self._emit(rec.get("icao"), before)
             if (live or replayed) and message.get("seq") is not None:
+                self._advance_seq(message["seq"])
+        elif kind == "early_metar_arrived":
+            rec = message.get("early")
+            if isinstance(rec, dict) and merge_early(self.early_latest, rec) and self.on_early is not None:
+                self.on_early(self.early_latest[str(rec.get("icao") or "").upper()])
+            if message.get("cached") is not True and message.get("seq") is not None:
                 self._advance_seq(message["seq"])
         elif kind == "awc_confirmed":
             if message.get("seq") is not None:
@@ -813,6 +1021,16 @@ class MetarClient:
         if ws is not None:
             await ws.send(json.dumps({"action": "subscribe", "notices": self.notices_enabled}))
 
+    async def set_early(self, enabled: bool) -> None:
+        """Opt the socket in or out of experimental early prints (Platform and Pro, and only while the server
+        has them on; a refusal arrives as an ``error`` frame on ``last_error``). Kept for reconnects."""
+        self.early_enabled = bool(enabled)
+        if not self.early_enabled:
+            self.early_latest.clear()
+        ws = self._ws
+        if ws is not None:
+            await ws.send(json.dumps({"action": "subscribe", "early": "experimental" if enabled else None}))
+
     async def _flush_grant_resume(self) -> None:
         ws = self._ws
         if self._datis_types_pending and ws is not None:
@@ -838,6 +1056,7 @@ class MetarClient:
         opened: float | None = None
         saw_message = False
         ping_task: asyncio.Task | None = None
+        self.last_refusal = None
         try:
             async with connect(self.handshake_url(), additional_headers=headers) as ws:
                 opened = time.monotonic()
@@ -878,6 +1097,14 @@ class MetarClient:
                 self._delay = BACKOFF_START_S
             return exc.rcvd.code if exc.rcvd is not None else exc.sent.code if exc.sent is not None else 1006
         except (InvalidStatus, OSError, TimeoutError, asyncio.TimeoutError) as exc:
+            refusal = refusal_info(exc)
+            if refusal is not None:
+                self.last_refusal = refusal
+                if refusal["status"] == 409:
+                    # 0.20.0: platform_not_selected (Plans v2). Retrying cannot fix it: stop and say why.
+                    self.last_error = {"type": "error", "code": refusal["code"] or "platform_not_selected",
+                                       "message": refusal["message"] or "no platform selected",
+                                       "status": 409, "account_url": refusal["body"].get("account_url")}
             return connect_failure_code(exc)
         finally:
             self._ws = None
@@ -895,7 +1122,7 @@ class MetarClient:
                 return
             if not should_retry(code if isinstance(code, int) else None):
                 return
-            wait = self._delay * (0.5 + random.random())
+            wait = retry_wait(self._delay * (0.5 + random.random()), self.last_refusal)
             self._delay = min(self._delay * 2.0, BACKOFF_CAP_S)
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=wait)

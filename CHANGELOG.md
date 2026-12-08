@@ -2,6 +2,17 @@
 
 The official client is the Python package `mobs-ws` on PyPI. The JavaScript package of the same name on npm is frozen at 0.18.1 and is no longer maintained.
 
+## 0.20.0 (unreleased, Python only; the SDK release is on hold)
+
+Needs a server with Plans v2 for the new behaviour; everything from 0.19.x keeps working. Not published to PyPI or npm: no `python-v0.20.0` tag exists, and `js/package.json` stays at 0.18.1.
+
+- **Handshake refusals:** a 409 (`platform_not_selected`) stops `run_forever` (close code 4409 from `connect_failure_code`, `should_retry` is false) and sets `last_refusal` and `last_error`. 429 and 503 retry with the jittered backoff but never sooner than `Retry-After` (header, else the body's `retry_after_s`; clamped to 300 s). New: `refusal_info`, `retry_wait`, `parse_retry_after`, `CLOSE_AUTH`, `CLOSE_PLATFORM_NOT_SELECTED`, `MAX_RETRY_AFTER_S`, `last_refusal`.
+- **Platforms and products:** `kalshi` joins `KNOWN_PLATFORMS` and `CHANNEL_PLATFORMS`; `cli` joins `CHANNEL_PRODUCTS`. `platform_slug()` and `platform_name()` map channel names and grant slugs. `ERROR_CODES` adds `lag_unavailable` and `platform_not_selected`.
+- **Merge rule (`newer_than`):** for the same `icao` and `versions`, `awc_confirmed: true` beats an unconfirmed copy (never the reverse), then the later frame wins; a cached frame never replaces a live one. `apply_awc_confirmed` copies `print_class` and `platforms_class` from the confirm frame when present.
+- **Print classification:** `DatisRecord.print_class` and `DatisRecord.platforms_class` (read and written by `to_dict` only when present); `is_settlement_print(record, platform)` and `qualifier(record, platform)` read a record's `platforms_class` defensively (guidance only; the platform's own resolution is final).
+- **Early book:** `MetarClient(early=True, on_early=...)`, `set_early()`, `early_latest`, `early_on`, `merge_early`, `drop_early_for`. Early prints never enter `latest`; an official record for the station at the same or a later `obs_time` retires the early copy.
+- **JS:** README deprecation note only (the frozen 0.18.1 client retries on every refusal, including 409).
+
 ## 0.19.0 (unreleased, Python only)
 
 Needs server v0.79.0+ (the Free and Pro plans) for channels and the single-station paths. Everything from 0.18.x keeps working unchanged. This release is not published to npm; `js/package.json` stays at 0.18.1.

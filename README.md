@@ -122,6 +122,8 @@ tokens. After this branch is merged to `main`, push an annotated tag
 version must match `python/pyproject.toml`, or the workflow stops before
 publishing.
 
+**0.20.0 is on hold.** The branch that adds it changes the version to 0.20.0 but nothing is released: do not push a `python-v0.20.0` tag until the owner approves the SDK release.
+
 Do not push `js-v*` tags. The JavaScript package is frozen at 0.18.1, and
 `.github/workflows/publish-js.yml` will refuse any other version.
 

@@ -3,7 +3,7 @@
 Official Python client for the MOBS `/v1/ws/metar` WebSocket (protocol 4).
 
 Requires Python 3.11+. `mobs-ws` 0.17.0+ for region and platform
-subscriptions, 0.18.0 for D-ATIS and feed notices (server v0.44.0+), 0.18.1 for the `amended` D-ATIS flag (server v0.46.0+), and 0.19.0 for named channels and the single-station REST helpers (server v0.79.0+). The only runtime dependency is `websockets`. HTTP backfill
+subscriptions, 0.18.0 for D-ATIS and feed notices (server v0.44.0+), 0.18.1 for the `amended` D-ATIS flag (server v0.46.0+), 0.19.0 for named channels and the single-station REST helpers (server v0.79.0+), and 0.20.0 (not released yet) for Plans v2 (refusals, `kalshi`, `cli`, print classification, early book). The only runtime dependency is `websockets`. HTTP backfill
 uses urllib from the standard library. Snapshot and resume are opt-in.
 The client applies `awc_confirmed` frames last-wins per (`icao`,
 `versions`), handles `station_late`, `station_recovered`, and `usage`
@@ -61,6 +61,36 @@ asyncio.run(main())
 ```bash
 python -m mobs_ws --airports KNYC,KLGA
 ```
+
+## Plans v2 and print classification (0.20.0, not released yet)
+
+Needs a server with Plans v2 (the Sandbox, Platform and Pro plans). Everything from 0.19.x keeps working.
+
+- **Handshake refusals.** A `409` (`platform_not_selected`: the account has not picked a platform yet) stops
+  `run_forever`: retrying cannot fix it. The reason is on `client.last_refusal` (`status`, `code`, `message`,
+  `retry_after_s`, `body`) and `client.last_error` (with `account_url`). A `429` (`rate_limited`) or `503`
+  (`unavailable`, `lag_unavailable`) retries with the usual backoff but never sooner than the server's
+  `Retry-After`. `401` and `403` still stop.
+- **`kalshi` and `cli`.** `kalshi` is a platform (`platform_slug`, `platform_name`, `KNOWN_PLATFORMS`,
+  `CHANNEL_PLATFORMS`) and `cli` a channel product (`mobs.cli.knyc`, `mobs.cli.kalshi`, `fetch_station(..., "cli", ...)`).
+  `ERROR_CODES` adds `lag_unavailable` and `platform_not_selected`.
+- **Same `versions`, later frame.** For one `icao` and `versions`, a copy with `awc_confirmed: true` replaces one
+  without it (never the other way round), then the later frame wins, and a cached frame never replaces a live
+  one. A second `new_metar_arrived` after `awc_confirmed` (the report as AWC shows it) therefore updates the
+  stored record. If an `awc_confirmed` frame carries `print_class` or `platforms_class`, they are copied into `latest`.
+- **Print classification** (only while the server has it on for your key; fields are absent until then).
+  Records carry `print_class` and `platforms_class`; `DatisRecord` gains `print_class` and `platforms_class`.
+  `is_settlement_print(record, "polymarket")` returns the platform entry's `settlement_print`
+  (True, False, or None when the record has no entry) and `qualifier(record, "polymarket-us")` returns the reason
+  on a false entry (`speci`, `no_temp`, `after_cutoff`, `awaiting_awc`) or None. These are guidance only: MOBS is
+  not a platform's source and is unaffiliated with Kalshi, Polymarket and Polymarket US. Each platform's own
+  resolution is final.
+- **Experimental early prints** (Platform and Pro, off on the server until MOBS turns them on). `MetarClient(...,
+  early=True)` adds `early=experimental` to the handshake (kept on reconnect); `await client.set_early(True/False)`
+  changes it mid-session. `early_metar_arrived` frames go to `client.early_latest` (newest per station) and
+  `on_early`, never to `latest`. An early print is a labeled copy from a national source; it is not the AWC print
+  and not a resolution value. It is dropped when an official record for that station and `obs_time` (or later)
+  arrives. A refused opt-in arrives as an `error` frame on `last_error`.
 
 ## Named channels (0.19.0, server v0.79.0+)
 
