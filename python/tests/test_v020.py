@@ -106,6 +106,21 @@ def test_409_platform_not_selected_stops_and_says_why():
                                  "status": 409, "account_url": "https://mobs.ws/account"}
 
 
+def test_every_refusal_sets_last_error_and_401_stops():
+    async def run():
+        server, port = await _refusal_server(401, {}, {"error": "unauthorized", "message": "a valid API key is required"})
+        try:
+            client = _client(port)
+            return await _sessions(client, 2), client
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    codes, client = asyncio.run(run())
+    assert codes == [4403] and client.last_refusal["status"] == 401
+    assert client.last_error["code"] == "unauthorized" and client.last_error["status"] == 401
+
+
 def test_close_codes_and_should_retry():
     assert not should_retry(mobs_ws.CLOSE_AUTH) and not should_retry(mobs_ws.CLOSE_PLATFORM_NOT_SELECTED)
     assert should_retry(1006) and should_retry(1013) and should_retry(None)
@@ -131,12 +146,16 @@ def test_429_and_503_retry_and_remember_retry_after(status, code):
     assert elapsed >= 0.4  # the 10 ms backoff alone would have retried at once
 
 
-def test_retry_wait_honours_retry_after_only_on_429_and_503():
-    assert retry_wait(1.0, {"status": 503, "retry_after_s": 30.0}) == 30.0
-    assert retry_wait(40.0, {"status": 429, "retry_after_s": 30.0}) == 40.0
+def test_retry_wait_honours_retry_after_only_on_429_and_503_and_adds_jitter():
+    zero, one = (lambda: 0.0), (lambda: 1.0)
+    assert retry_wait(1.0, {"status": 503, "retry_after_s": 30.0}, rand=zero) == 30.0
+    assert retry_wait(1.0, {"status": 503, "retry_after_s": 30.0}, rand=one) == 37.5  # + a quarter
+    assert retry_wait(1.0, {"status": 503, "retry_after_s": 2.0}, rand=one) == 3.0  # + at least 1 s
+    assert retry_wait(100.0, {"status": 429, "retry_after_s": 30.0}, rand=zero) == 100.0
     assert retry_wait(1.0, {"status": 409, "retry_after_s": 30.0}) == 1.0
     assert retry_wait(1.0, {"status": 502, "retry_after_s": 30.0}) == 1.0
     assert retry_wait(1.0, None) == 1.0 and retry_wait(1.0, {"status": 503, "retry_after_s": None}) == 1.0
+    assert 30.0 <= retry_wait(1.0, {"status": 503, "retry_after_s": 30.0}) <= 37.5
 
 
 def test_parse_retry_after():
@@ -162,13 +181,25 @@ def test_refusal_info_prefers_the_header_then_the_body():
     assert refusal_info(InvalidStatus(Response()))["code"] is None
     assert refusal_info(OSError()) is None
 
+    class Odd:
+        status_code = 503
+        body = b'{"error": 5, "message": ["x"]}'
+
+        class headers:
+            @staticmethod
+            def get_all(name):
+                raise RuntimeError("two values")
+
+    odd = refusal_info(InvalidStatus(Odd()))
+    assert odd["status"] == 503 and odd["code"] is None and odd["message"] is None and odd["retry_after_s"] is None
+
 
 # ---- kalshi, cli, codes, slugs ---------------------------------------------------------------------------
 
 
 def test_kalshi_cli_and_the_v2_error_codes():
     assert mobs_ws.CHANNEL_PRODUCTS == ("metar", "hf", "datis", "cli")
-    assert mobs_ws.CHANNEL_PLATFORMS == ("kalshi", "polymarket", "polymarket-us")
+    assert mobs_ws.CHANNEL_PLATFORMS == ("polymarket", "polymarket-us", "kalshi")
     assert "kalshi" in mobs_ws.KNOWN_PLATFORMS
     assert mobs_ws.channel_name("metar", "Kalshi") == "mobs.metar.kalshi"
     assert mobs_ws.channel_name("cli", "KNYC") == "mobs.cli.knyc"
@@ -201,10 +232,10 @@ def test_a_kalshi_platform_channel_is_not_resent_as_a_grant():
 def test_a_confirmed_copy_beats_an_unconfirmed_one_and_never_the_reverse():
     latest: dict = {}
     merge_record(latest, rec(awc_confirmed=True, source="awc"), live=True)
-    merge_record(latest, rec(raw_metar=BODY + " X", source="msc"), live=True)  # later, but not confirmed
+    merge_record(latest, rec(raw_metar=BODY + " X", source="national"), live=True)  # later, but not confirmed
     assert latest["KLGA"]["awc_confirmed"] is True and latest["KLGA"]["source"] == "awc"
     held = {}
-    merge_record(held, rec(source="msc"), live=True)
+    merge_record(held, rec(source="national"), live=True)
     merge_record(held, rec(awc_confirmed=True, source="awc", raw_metar=BODY + " Y"), live=False)  # cached but confirmed
     assert held["KLGA"]["source"] == "awc"
 
@@ -213,9 +244,9 @@ def test_later_frame_wins_at_equal_confirmation_and_cached_never_replaces_live()
     assert newer_than(rec(_live=True), rec(_live=True))  # a later live frame is an update
     assert not newer_than(rec(_live=False), rec(_live=True))
     assert newer_than(rec(_live=True), rec(_live=False))
-    assert not newer_than(rec(_live=False), rec(_live=False))
+    assert newer_than(rec(_live=False), rec(_live=False))  # equal level: the later frame wins
     assert newer_than(rec(versions="2026-12-07T14:51:00+00:00/METAR/1"), rec())  # a new versions
-    assert newer_than(rec(_live=False, raw_metar="other"), rec(_live=False))  # a different body, same level
+    assert not newer_than(rec(_live=False, raw_metar="other"), rec(_live=True))  # cached never beats live
 
 
 def test_the_awc_copy_after_awc_confirmed_replaces_the_stored_copy_and_keeps_classification():
@@ -233,16 +264,54 @@ def test_the_awc_copy_after_awc_confirmed_replaces_the_stored_copy_and_keeps_cla
     assert qualifier(held, "polymarket") is None and len(seen) == 3 and client.seq == 3
 
 
-def test_awc_confirmed_copies_print_classification_when_the_frame_carries_it():
+def test_awc_confirmed_leaves_print_classification_alone():
     latest = {"KLGA": rec(print_class="experimental", platforms_class={"polymarket": {"settlement_print": False}})}
     apply_awc_confirmed(latest, {"icao": "KLGA", "versions": V, "awc_confirmed_at": "t",
                                  "print_class": "routine_metar", "platforms_class": {"polymarket": {"settlement_print": True}}})
-    assert latest["KLGA"]["awc_confirmed"] is True and latest["KLGA"]["print_class"] == "routine_metar"
-    assert is_settlement_print(latest["KLGA"], "polymarket") is True
-    apply_awc_confirmed(latest, {"icao": "KLGA", "versions": V, "awc_confirmed_at": "t2"})  # no fields: untouched
-    assert latest["KLGA"]["print_class"] == "routine_metar"
-    apply_awc_confirmed(latest, {"icao": "KLGA", "versions": "other", "print_class": "x"})  # unseen versions: ignored
-    assert latest["KLGA"]["print_class"] == "routine_metar"
+    assert latest["KLGA"]["awc_confirmed"] is True and latest["KLGA"]["print_class"] == "experimental"
+    assert is_settlement_print(latest["KLGA"], "polymarket") is False
+
+
+def test_a_replayed_awc_copy_after_a_reconnect_updates_the_held_record():
+    client = MetarClient(["KLGA"], token="t", url="ws://127.0.0.1:9/v1/ws/metar")
+    first = rec(source="national", print_class="experimental",
+                platforms_class={"polymarket": {"settlement_print": False, "qualifier": "awaiting_awc"}})
+    client.handle_frame({"type": "new_metar_arrived", "cached": False, "replay": False, "seq": 1, "data": [first]})
+    client.latest["KLGA"]["_live"] = False  # what opening a new socket does to held records
+    client.handle_frame({"type": "awc_confirmed", "icao": "KLGA", "versions": V, "awc_confirmed_at": "t", "seq": 2})
+    awc = rec(awc_confirmed=True, source="awc", print_class="routine_metar", platforms_class={"polymarket": {"settlement_print": True}})
+    seen = []
+    client.on_record = seen.append
+    client.handle_frame({"type": "new_metar_arrived", "cached": False, "replay": True, "seq": 3, "data": [awc]})
+    held = client.latest["KLGA"]
+    assert held["source"] == "awc" and is_settlement_print(held, "polymarket") is True and len(seen) == 1 and client.seq == 3
+
+
+def test_a_snapshot_on_a_new_socket_updates_a_record_held_from_the_old_one():
+    held = {}
+    merge_record(held, rec(source="national"), live=True)
+    held["KLGA"]["_live"] = False  # a new socket opened
+    merge_record(held, rec(source="awc", awc_confirmed=True, raw_metar=BODY + " AWC"), live=False)
+    assert held["KLGA"]["source"] == "awc"
+    # ... but within one socket a cached frame never replaces a live one, whatever its text
+    live_held = {}
+    merge_record(live_held, rec(source="national"), live=True)
+    merge_record(live_held, rec(source="x", raw_metar="different text"), live=False)
+    assert live_held["KLGA"]["source"] == "national"
+
+
+def test_a_cached_row_of_the_same_report_keeps_fields_it_lacks():
+    held = {}
+    merge_record(held, rec(parsed={"temp_c": 7}), live=True)
+    held["KLGA"]["_live"] = False
+    merge_record(held, rec(awc_confirmed=True), live=False)  # a REST row: confirmed, no per-socket fields
+    assert held["KLGA"]["awc_confirmed"] is True and held["KLGA"]["parsed"] == {"temp_c": 7}
+
+
+def test_the_client_marks_held_records_cached_when_a_socket_opens():
+    import mobs_ws.client as c
+
+    assert "held[\"_live\"] = False" in Path(c.__file__).read_text()
 
 
 # ---- print classification helpers -------------------------------------------------------------------------
@@ -334,6 +403,50 @@ def test_the_official_print_retires_the_early_copy_and_a_later_early_survives():
     assert client.early_latest == {} and client.latest["CYYZ"]["awc_confirmed"] is True
 
 
+def test_early_book_edge_cases():
+    client = MetarClient(["CYYZ"], token="t", url="ws://127.0.0.1:9/v1/ws/metar", early=True)
+    seen = []
+    client.on_early = seen.append
+    official = {"icao": "CYYZ", "versions": "v", "obs_time": "2026-12-07T12:00:00+00:00", "report_type": "METAR",
+                "raw_metar": "METAR CYYZ", "awc_confirmed": True}
+    client.handle_frame({"type": "new_metar_arrived", "cached": False, "replay": False, "seq": 1, "data": [official]})
+    # an early print (e.g. a national amendment) for a report that is already official is stale
+    client.handle_frame({"type": "early_metar_arrived", "cached": False, "replay": False, "seq": 2,
+                         "early": early(supersedes_early="x", early_versions="early:b")})
+    assert client.early_latest == {} and seen == []
+    # a cached early frame does not advance seq; a newer-obs early print is kept
+    client.handle_frame({"type": "early_metar_arrived", "cached": True, "replay": False, "seq": 90,
+                         "early": early(obs_time="2026-12-07T13:00:00+00:00", early_versions="early:c")})
+    assert client.seq == 2 and "CYYZ" in client.early_latest
+    # a later SPECI does not retire the early METAR; a later METAR does
+    speci = {"icao": "CYYZ", "versions": "s", "obs_time": "2026-12-07T13:07:00+00:00", "report_type": "SPECI"}
+    client.handle_frame({"type": "new_metar_arrived", "cached": False, "replay": False, "seq": 3, "data": [speci]})
+    assert "CYYZ" in client.early_latest
+    # a resume refetch retires it too
+    client._apply_resume([{"icao": "CYYZ", "versions": "m", "obs_time": "2026-12-07T13:00:00+00:00", "report_type": "METAR"}])
+    assert client.early_latest == {}
+    # a late older amendment cannot step back
+    book = {}
+    merge_early(book, early(early_versions="early:1"))
+    merge_early(book, early(early_versions="early:2", supersedes_early="early:1"))
+    assert merge_early(book, early(early_versions="early:1")) is False and book["CYYZ"]["early_versions"] == "early:2"
+
+
+def test_a_refused_early_opt_in_does_not_reset_datis_support():
+    client = MetarClient(["KJFK"], token="t", url="ws://127.0.0.1:9/v1/ws/metar", datis=["KJFK"], early=True)
+    client.handle_frame({"type": "subscription_updated", "icaos": ["KJFK"], "datis_icaos": ["KJFK"], "datis_types": ["combined"]})
+    assert client.datis_supported is True
+    client.handle_frame({"type": "error", "code": "unavailable", "message": "early prints are not on"})
+    assert client.datis_supported is True and client.held_datis == ["KJFK"]
+
+
+def test_the_datis_record_is_still_hashable_with_print_classification():
+    row = {"icao": "KJFK", "type": "combined", "letter": "A", "issued_at": "i", "text": "t", "arrived_at": "a",
+           "source": "swim", "revision": 0, "versions": "v", "platforms_class": {"kalshi": {"settlement_print": False}}}
+    record = DatisRecord.from_dict(row)
+    assert hash(record) == hash(DatisRecord.from_dict(row)) and len({record, DatisRecord.from_dict(row)}) == 1
+
+
 def test_the_early_book_clears_when_the_server_stops_echoing_the_opt_in():
     client = MetarClient(["CYYZ"], token="t", url="ws://127.0.0.1:9/v1/ws/metar", early=True)
     client.handle_frame({"type": "subscription_updated", "icaos": ["CYYZ"], "early": "experimental"})
@@ -377,7 +490,8 @@ def test_version_and_exports():
 def test_no_forbidden_words_or_internal_names_in_the_python_package():
     word = "de" + "layed"
     pattern = re.compile(rf"{word}|metar\.ws|metarws|\$\s?\d", re.I)
-    for path in [*(ROOT / "src").rglob("*.py"), ROOT / "README.md", ROOT.parent / "CHANGELOG.md"]:
+    for path in [*(ROOT / "src").rglob("*.py"), ROOT / "README.md", ROOT.parent / "CHANGELOG.md",
+                 ROOT.parent / "README.md", ROOT.parent / "js" / "README.md"]:
         text = path.read_text(encoding="utf-8")
         text = text.replace("https://mobs.ws", "").replace("mobs.ws", "")
         hits = [m.group(0) for m in pattern.finditer(text)]

@@ -21,6 +21,8 @@ def main() -> None:
     airports = [part.strip() for part in args.airports.split(",") if part.strip()]
     client = MetarClient(airports, token=token, url=args.url)
     asyncio.run(client.run_forever())
+    if client.last_refusal and client.last_refusal["status"] in (401, 403, 409) and client.last_error:
+        sys.exit(f"refused ({client.last_error['status']} {client.last_error['code']}): {client.last_error['message']}")
 
 
 if __name__ == "__main__":

@@ -68,21 +68,25 @@ Needs a server with Plans v2 (the Sandbox, Platform and Pro plans). Everything f
 
 - **Handshake refusals.** A `409` (`platform_not_selected`: the account has not picked a platform yet) stops
   `run_forever`: retrying cannot fix it. The reason is on `client.last_refusal` (`status`, `code`, `message`,
-  `retry_after_s`, `body`) and `client.last_error` (with `account_url`). A `429` (`rate_limited`) or `503`
-  (`unavailable`, `lag_unavailable`) retries with the usual backoff but never sooner than the server's
-  `Retry-After`. `401` and `403` still stop.
+  `retry_after_s`, `body`) and `client.last_error` (with `account_url`), and `python -m mobs_ws` exits with it. A
+  `429` (`rate_limited`) or `503` (`unavailable`, `lag_unavailable`) retries with the usual backoff but never
+  sooner than the server's `Retry-After` (plus a little jitter). `401` and `403` still stop. Every refusal sets
+  `last_refusal` and `last_error`.
 - **`kalshi` and `cli`.** `kalshi` is a platform (`platform_slug`, `platform_name`, `KNOWN_PLATFORMS`,
-  `CHANNEL_PLATFORMS`) and `cli` a channel product (`mobs.cli.knyc`, `mobs.cli.kalshi`, `fetch_station(..., "cli", ...)`).
+  `CHANNEL_PLATFORMS`) and `cli` a channel product (`mobs.cli.knyc`, `mobs.cli.kalshi`, `mobs.cli.polymarket-us`; there is no `mobs.cli.polymarket`).
   `ERROR_CODES` adds `lag_unavailable` and `platform_not_selected`.
 - **Same `versions`, later frame.** For one `icao` and `versions`, a copy with `awc_confirmed: true` replaces one
   without it (never the other way round), then the later frame wins, and a cached frame never replaces a live
-  one. A second `new_metar_arrived` after `awc_confirmed` (the report as AWC shows it) therefore updates the
-  stored record. If an `awc_confirmed` frame carries `print_class` or `platforms_class`, they are copied into `latest`.
+  one from the same socket (held records are marked cached when a socket opens, so the new socket's snapshot or
+  replay can update them). A second `new_metar_arrived` after `awc_confirmed` (the report as AWC shows it, live or
+  replayed) therefore updates the stored record, and `on_record` fires again for the same `versions`. Until that
+  copy arrives, a confirmed record can still say `awaiting_awc` in `platforms_class`; the server sends no AWC copy
+  when it has no text for it.
 - **Print classification** (only while the server has it on for your key; fields are absent until then).
   Records carry `print_class` and `platforms_class`; `DatisRecord` gains `print_class` and `platforms_class`.
   `is_settlement_print(record, "polymarket")` returns the platform entry's `settlement_print`
-  (True, False, or None when the record has no entry) and `qualifier(record, "polymarket-us")` returns the reason
-  on a false entry (`speci`, `no_temp`, `after_cutoff`, `awaiting_awc`) or None. These are guidance only: MOBS is
+  (True, False, or None when the record has no entry) and `qualifier(record, "polymarket")` returns the reason
+  on a false entry (`speci`, `no_temp`, `after_cutoff`, `awaiting_awc`; the last is Polymarket only) or None. These are guidance only: MOBS is
   not a platform's source and is unaffiliated with Kalshi, Polymarket and Polymarket US. Each platform's own
   resolution is final.
 - **Experimental early prints** (Platform and Pro, off on the server until MOBS turns them on). `MetarClient(...,

@@ -173,7 +173,7 @@ def test_connect_asyncio_timeout_backs_off(monkeypatch):
     asyncio.run(run())
 
 
-def test_version_is_0180():
+def test_version_and_codes():
     assert mobs_ws.__version__ == "0.20.0"
     assert mobs_ws.MAX_GRANTS == 10
     assert "invalid_region" in mobs_ws.ERROR_CODES
@@ -304,7 +304,7 @@ def test_channel_name_and_urls():
     assert mobs_ws.platforms_url("wss://mobs.ws", "Polymarket") == "https://mobs.ws/v1/platforms/polymarket"
     for code in ("unknown_channel", "not_in_plan", "airport_limit", "unknown_platform"):
         assert code in mobs_ws.ERROR_CODES
-    assert mobs_ws.CHANNEL_PLATFORMS == ("kalshi", "polymarket", "polymarket-us")
+    assert mobs_ws.CHANNEL_PLATFORMS == ("polymarket", "polymarket-us", "kalshi")
 
 
 def test_channels_are_restored_on_reconnect_in_the_first_body():
