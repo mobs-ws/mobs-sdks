@@ -103,7 +103,7 @@ Needs a server with Plans v2 (the Sandbox, Platform and Pro plans). Everything f
   `on_early`, never to `latest` or `on_record`. A print with `supersedes_early` replaces the one it names. An early
   print is dropped when an official record for that station and `obs_time` (or a later METAR) arrives; the server sends
   no frame that confirms, rejects or expires one. A refused opt-in (`not_in_plan` or `unavailable`) arrives as an
-  `error` frame and is kept on `client.last_early_error` (and `last_error`); the server then drops the opt-in and
+  `error` frame and is kept on `client.last_early_error` (and `last_error`; the match is on the server's message, which begins "Direct feeds (experimental)", so `last_error` is the reliable copy); the server then drops the opt-in and
   `client.early_on` turns False. Direct feeds are WebSocket only.
 
 ## CLI, kalshi, HF and trader fields (0.20.0)
@@ -121,7 +121,9 @@ Needs a server with Plans v2 (the Sandbox, Platform and Pro plans). Everything f
 - `latest` never goes back to an older `obs_time`: a late revision of an earlier report, a
   snapshot or a backfill does not replace a newer report and does not call `on_record`. Such a report (a late COR,
   or AWC's copy of an earlier routine METAR after a SPECI) goes to `on_revision` and `client.older` (newest 12
-  `obs_time` per station, keyed by `obs_time`) when it is new to the client or changes.
+  `obs_time` per station, keyed by `obs_time`; it also holds each report a later one replaced) when it is new to the
+  client or changes. After a partial resume, a missed report older than the `GET /v1/metar/latest` row reaches
+  `on_revision`, not `on_record`.
 - `on_record` fires for a second frame with the same `versions` only when it adds something (the AWC copy after
   `awc_confirmed`, a confirmed snapshot); a reconnect snapshot that repeats the held report does not.
 

@@ -303,7 +303,7 @@ def merge_record(latest: dict[str, dict], record: dict, *, live: bool = False) -
     if held is None or newer_than(item, held):
         if held is not None and not live and held.get("versions") == item.get("versions"):
             # A cached copy of the same report: keep fields it lacks (a REST row has no per-socket opt-ins) and
-            # the first live receipt's ``ingest_age_s`` (a snapshot sends null).
+            # the held ``ingest_age_s`` (a snapshot sends null).
             item = {**held, **item}
             if item.get("ingest_age_s") is None and held.get("ingest_age_s") is not None:
                 item["ingest_age_s"] = held["ingest_age_s"]
@@ -566,7 +566,7 @@ def _http_base(base: str) -> tuple[str, str]:
 
 
 def station_url(base: str, product: str, icao: str) -> str:
-    """``/v1/{metar|hf|datis}/{icao}`` on the server behind ``base`` (a ws or http URL)."""
+    """``/v1/{metar|hf|datis|cli}/{icao}`` on the server behind ``base`` (a ws or http URL)."""
     product = str(product).lower()
     if product not in CHANNEL_PRODUCTS:
         raise ValueError(f"product must be one of {', '.join(CHANNEL_PRODUCTS)}")
@@ -874,9 +874,13 @@ class MetarClient:
                 self._advance_seq(message["seq"])
         elif kind == "early_metar_arrived":
             rec = message.get("early")
-            official = self.latest.get(str(rec.get("icao") or "").upper()) if isinstance(rec, dict) else None
-            if official is not None and official_covers_early(official, rec):
-                pass  # the official report is already held: an early copy of it is stale
+            icao_key = str(rec.get("icao") or "").upper() if isinstance(rec, dict) else ""
+            official = self.latest.get(icao_key) if icao_key else None
+            superseded = (self.older.get(icao_key) or {}).get(str(rec.get("obs_time") or "")) if icao_key else None
+            if (official is not None and official_covers_early(official, rec)) or (
+                superseded is not None and official_covers_early(superseded, rec)
+            ):
+                pass  # the official report is already held (as latest, or superseded by a later one): stale
             elif isinstance(rec, dict) and merge_early(self.early_latest, rec) and self.on_early is not None:
                 self.on_early(self.early_latest[str(rec.get("icao") or "").upper()])
             if message.get("cached") is not True and message.get("seq") is not None:

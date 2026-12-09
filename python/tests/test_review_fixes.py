@@ -102,3 +102,47 @@ def test_an_early_print_without_obs_time_is_never_kept():
     book = {}
     assert merge_early(book, {"icao": "CYYZ", "raw_metar": "METAR CYYZ", "early_versions": "early:x", "obs_time": None}) is False
     assert book == {}
+
+
+def test_a_snapshot_that_changes_only_platforms_class_or_brings_a_new_versions_fires_on_record():
+    client, seen, _ = make()
+    client.handle_frame(frame(rec(T1, V1, platforms_class={"polymarket": {"settlement_print": False, "qualifier": "awaiting_awc"}}), 1))
+    reopen(client)
+    client.handle_frame(frame(rec(T1, V1, ingest_age_s=None, platforms_class={"polymarket": {"settlement_print": True}}), 1, cached=True))
+    assert len(seen) == 2 and seen[-1]["platforms_class"]["polymarket"]["settlement_print"] is True
+    reopen(client)
+    client.handle_frame(frame(rec(T1, f"{T1}/METAR/1", ingest_age_s=None), 1, cached=True))
+    assert len(seen) == 3 and seen[-1]["versions"] == f"{T1}/METAR/1"
+
+
+def test_the_client_marks_the_older_book_cached_when_a_socket_opens():
+    import inspect
+
+    import mobs_ws.client as module
+
+    source = inspect.getsource(module.MetarClient._session)
+    assert "self.older.values()" in source and '["_live"] = False' in source
+
+
+def test_a_late_direct_feed_copy_of_a_report_held_as_older_is_ignored():
+    client, _, _ = make()
+    seen = []
+    client.on_early = seen.append
+    client.handle_frame(frame(rec(T1, V1, awc_confirmed=True), 1))
+    client.handle_frame(frame(rec(T2, V2, report_type="SPECI"), 2))
+    early = {"icao": "KLGA", "raw_metar": "METAR KLGA late text", "obs_time": T1, "report_type": "METAR",
+             "early_versions": f"early:{T1}/METAR/9", "label": "x", "experimental": True, "official": False}
+    client.handle_frame({"type": "early_metar_arrived", "cached": False, "replay": False, "seq": 3, "early": early})
+    assert client.early_latest == {} and seen == []
+
+
+def test_the_older_book_keeps_the_newest_twelve_and_type_confirmed_follows_awc_confirmed():
+    client, _, revised = make()
+    for minute in range(20):
+        obs = f"2026-12-07T14:{minute:02d}:00+00:00"
+        client.handle_frame(frame(rec(obs, f"{obs}/METAR/0", type_confirmed=False), minute + 1))
+    kept = sorted(client.older["KLGA"])
+    assert kept == [f"2026-12-07T14:{m:02d}:00+00:00" for m in range(7, 19)]
+    target = "2026-12-07T14:18:00+00:00/METAR/0"
+    client.handle_frame({"type": "awc_confirmed", "icao": "KLGA", "versions": target, "awc_confirmed_at": "x", "type_confirmed": True, "seq": 99})
+    assert revised[-1]["versions"] == target and revised[-1]["type_confirmed"] is True and revised[-1]["awc_confirmed"] is True
