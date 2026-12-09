@@ -3,7 +3,7 @@
 Official Python client for the MOBS `/v1/ws/metar` WebSocket (protocol 4).
 
 Requires Python 3.11+. `mobs-ws` 0.17.0+ for region and platform
-subscriptions, 0.18.0 for D-ATIS and feed notices (server v0.44.0+), 0.18.1 for the `amended` D-ATIS flag (server v0.46.0+), and 0.19.0 for named channels and the single-station REST helpers (server v0.79.0+). The only runtime dependency is `websockets`. HTTP backfill
+subscriptions, 0.18.0 for D-ATIS and feed notices (server v0.44.0+), 0.18.1 for the `amended` D-ATIS flag (server v0.46.0+), 0.19.0 for named channels and the single-station REST helpers (server v0.79.0+), and 0.20.0 for Plans v2 (refusals, `kalshi`, `cli`, HF and trader fields, print classification, Direct feeds (experimental)). The only runtime dependency is `websockets`. HTTP backfill
 uses urllib from the standard library. Snapshot and resume are opt-in.
 The client applies `awc_confirmed` frames last-wins per (`icao`,
 `versions`), handles `station_late`, `station_recovered`, and `usage`
@@ -62,13 +62,80 @@ asyncio.run(main())
 python -m mobs_ws --airports KNYC,KLGA
 ```
 
+## Plans v2, print classification and Direct feeds (0.20.0)
+
+Needs a server with Plans v2 (the Sandbox, Platform and Pro plans). Everything from 0.19.x keeps working except the behavior changes in the CHANGELOG (a 409 ends `run_forever`, `latest` never goes back to an older `obs_time`, a repeated `versions` can call `on_record` again).
+
+- **Handshake refusals.** A `409` (`platform_not_selected`: the account has not picked a platform yet) stops
+  `run_forever`: retrying cannot fix it. The reason is on `client.last_refusal` (`status`, `code`, `message`,
+  `retry_after_s`, `body`) and `client.last_error` (with `account_url`), and `python -m mobs_ws` exits with it. A
+  `429` (`rate_limited`) or `503` (`unavailable`, `lag_unavailable`) retries with the usual backoff but never
+  sooner than the server's `Retry-After` (plus a little jitter). `401` and `403` still stop, and so does a server
+  close with code 4403 (key revoked, access ended). Every refusal sets `last_refusal` and `last_error`.
+- **`kalshi` and `cli`.** `kalshi` is a platform (`platform_slug`, `platform_name`, `KNOWN_PLATFORMS`,
+  `CHANNEL_PLATFORMS`) and `cli` a channel product (`mobs.cli.knyc`, `mobs.cli.kalshi`, `mobs.cli.polymarket-us`; there is no `mobs.cli.polymarket`).
+  `ERROR_CODES` adds `lag_unavailable` and `platform_not_selected`.
+- **Sandbox, Platform and Pro on the socket.** `client.plan_state` mirrors the server's `plan_state` (`tier`,
+  `platforms`, `rt_station`, `lag_s`) and `client.lag` its per-channel Sandbox `lag` object, both from the latest
+  `subscription_updated` (None until the server sends them).
+- **Same `versions`, later frame.** For one `icao` and `versions`, a copy with `awc_confirmed: true` replaces one
+  without it (never the other way round), then the later frame wins, and a cached frame never replaces a live
+  one from the same socket (held records are marked cached when a socket opens, so the new socket's snapshot or
+  replay can update them). A second `new_metar_arrived` after `awc_confirmed` (the report as AWC shows it, live or
+  replayed) therefore updates the stored record, and `on_record` fires again for the same `versions`. Until that
+  copy arrives, a confirmed record can still say `awaiting_awc` in `platforms_class`; the server sends no AWC copy
+  when it has no text for it. With the trader fields on, `awc_confirmed` also sets `type_confirmed` on the held record.
+- **Print classification** (only while the server has it on for your key; fields are absent until then).
+  Records carry `print_class` and `platforms_class`; `DatisRecord` gains `print_class` and `platforms_class`.
+  `is_settlement_print(record, "polymarket")` returns the platform entry's `settlement_print`
+  (True, False, or None when the record has no entry) and `qualifier(record, "polymarket")` returns the reason
+  on a false entry (`speci`, `no_temp`, `after_cutoff`, `awaiting_awc`; the last is Polymarket only) or None. A SPECI is
+  labeled on the stream like any other print (`print_class` `speci`, `qualifier` `speci`). These are guidance only: MOBS is
+  not a platform's source and is unaffiliated with Kalshi, Polymarket and Polymarket US. Each platform's own
+  resolution is final.
+- **Direct feeds (experimental)** (Platform and Pro; off on the server until MOBS turns them on, and an opt-in then gets
+  an `unavailable` error). Where a country's own weather service publishes a METAR or SPECI before AWC, MOBS sends that
+  text as a separate `early_metar_arrived` frame. It is not the AWC print and not a resolution value: show its `label`
+  and treat the official report as the one that counts. `MetarClient(..., early=True)` adds `early=experimental` to the
+  handshake (kept on reconnect); `await client.set_early(True/False)` sends `"early": "experimental"` (or `null`)
+  mid-session. The names on the wire are the same as ever (`early`, `early_metar_arrived`, `early_versions`,
+  `supersedes_early`); the Python names keep `early` too. Frames go to `client.early_latest` (newest per station) and
+  `on_early`, never to `latest` or `on_record`. A print with `supersedes_early` replaces the one it names. An early
+  print is dropped when an official record for that station and `obs_time` (or a later METAR) arrives; the server sends
+  no frame that confirms, rejects or expires one. A refused opt-in (`not_in_plan` or `unavailable`) arrives as an
+  `error` frame and is kept on `client.last_early_error` (and `last_error`; the match is on the server's message, which begins "Direct feeds (experimental)", so `last_error` is the reliable copy); the server then drops the opt-in and
+  `client.early_on` turns False. Direct feeds are WebSocket only.
+
+## CLI, kalshi, HF and trader fields (0.20.0)
+
+- `mobs.cli.{icao|kalshi|polymarket-us}` (Platform and Pro, for Kalshi and Polymarket US stations; there is no `mobs.cli.polymarket`; CLI frames are not replayed after a resume, so take `fetch_station(..., "cli", icao)` for a snapshot) and the
+  kalshi platform channels (`mobs.metar.kalshi`, …). `new_cli_arrived` records are kept per
+  (icao, `climate_date`) in `cli_latest` and passed to `on_cli`. `issuance_type` is
+  `preliminary`, `final`, or `corrected` (the values changed from the first final for that
+  date; a same-value re-issue stays `final`).
+- `new_hfmetar_arrived` readings (Platform and Pro) are kept per icao in `hf_latest` and passed to `on_hf`. HF is live only: no `seq`, no snapshot, not replayed after a resume. The client keeps the newest reading per station, so an older reading in the same batch reaches `on_frame` only.
+- `MetarClient(..., fields="trader")` (or `await client.set_fields("trader")`) asks the
+  server for the trader fields on every record: `revision`, `supersedes`, `change`, `cor`,
+  `type_confirmed`, `temp_src`, `temp_c_x10`, `temp_f`, `max_6h_c`, `min_6h_c`, `max_24h_c`,
+  `min_24h_c`. A revision is not always a correction: only `change == "cor"` is a COR.
+- `latest` never goes back to an older `obs_time`: a late revision of an earlier report, a
+  snapshot or a backfill does not replace a newer report and does not call `on_record`. Such a report (a late COR,
+  or AWC's copy of an earlier routine METAR after a SPECI) goes to `on_revision` and `client.older` (newest 12
+  `obs_time` per station, keyed by `obs_time`; it also holds each report a later one replaced) when it is new to the
+  client or changes. After a partial resume, a missed report older than the `GET /v1/metar/latest` row reaches
+  `on_revision`, not `on_record`.
+- `on_record` fires for a second frame with the same `versions` only when it adds something (the AWC copy after
+  `awc_confirmed`, a confirmed snapshot); a reconnect snapshot that repeats the held report does not.
+
 ## Named channels (0.19.0, server v0.79.0+)
 
-Channels go in a `subscribe` message, not in the handshake query. Free
-plans take `mobs.hf.{icao}` only (US catalog stations, 5 per account);
-Pro takes every product and the platform channels (`mobs.metar.polymarket`,
-`mobs.hf.polymarket-us`, and so on). `channel_name("metar", "KSEA")` builds
-`mobs.metar.ksea`. `fetch_station` calls `GET /v1/{metar|hf|datis}/{icao}`;
+Channels go in a `subscribe` message, not in the handshake query. From
+0.20.0 the plans are Sandbox (`mobs.metar.*` on its platform), Platform
+(adds `mobs.hf.*` and `mobs.cli.*` on its platform) and Pro (every product and
+platform; D-ATIS is Pro only); platform channels are `mobs.metar.polymarket`,
+`mobs.hf.polymarket-us`, `mobs.cli.kalshi`, and so on. Servers of the 0.19.0
+era had Free and Pro plans. `channel_name("metar", "KSEA")` builds
+`mobs.metar.ksea`. `fetch_station` calls `GET /v1/{metar|hf|datis|cli}/{icao}`;
 `fetch_platforms` calls the public `GET /v1/platforms[/{name}]` and sends
 no key.
 

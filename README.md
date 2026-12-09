@@ -12,7 +12,9 @@ The client speaks **protocol 4** (snapshot, resume, `awc_confirmed`,
 the `usage` frame, US `state` / `bbox` region grants, `polymarket_com` /
 `polymarket_us` platform grants, and — from 0.19.0 — named channels
 `mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}` and the
-single-station REST helpers). A grant counts as one subscription; a
+single-station REST helpers; from 0.20.0 also `mobs.cli.*`, the kalshi
+platform channels, HF frames, the opt-in trader fields and Direct feeds
+(experimental)). A grant counts as one subscription; a
 socket may hold at most 10. Snapshot frames are marked `cached`. On
 reconnect, held channels are restored in the first subscribe, along
 with `since_seq` / `boot_id`. The first state, first bounding box, and
@@ -117,10 +119,12 @@ setInterval(() => {
 
 The Python package is released from GitHub Actions with no stored registry
 tokens. After this branch is merged to `main`, push an annotated tag
-`python-vX.Y.Z` (for 0.19.0: `python-v0.19.0`). That runs
+`python-vX.Y.Z` (for 0.20.0: `python-v0.20.0`). That runs
 `.github/workflows/publish-python.yml` (PyPI Trusted Publishing). The tag
 version must match `python/pyproject.toml`, or the workflow stops before
 publishing.
+
+Tag the merge commit on `main`, not a branch, and push no other tag.
 
 Do not push `js-v*` tags. The JavaScript package is frozen at 0.18.1, and
 `.github/workflows/publish-js.yml` will refuse any other version.
