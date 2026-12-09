@@ -12,7 +12,9 @@ The client speaks **protocol 4** (snapshot, resume, `awc_confirmed`,
 the `usage` frame, US `state` / `bbox` region grants, `polymarket_com` /
 `polymarket_us` platform grants, and — from 0.19.0 — named channels
 `mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}` and the
-single-station REST helpers). A grant counts as one subscription; a
+single-station REST helpers; from 0.20.0 also `mobs.cli.*`, the kalshi
+platform channels, HF frames, the opt-in trader fields and Direct feeds
+(experimental)). A grant counts as one subscription; a
 socket may hold at most 10. Snapshot frames are marked `cached`. On
 reconnect, held channels are restored in the first subscribe, along
 with `since_seq` / `boot_id`. The first state, first bounding box, and
@@ -122,7 +124,7 @@ tokens. After this branch is merged to `main`, push an annotated tag
 version must match `python/pyproject.toml`, or the workflow stops before
 publishing.
 
-**0.20.0 is on hold.** The branch that adds it changes the version to 0.20.0 but nothing is released: do not push a `python-v0.20.0` tag until the owner approves the SDK release.
+Releasing 0.20.0: merge the 0.20.0 pull request to `main`, then push the annotated tag `python-v0.20.0` from the merge commit. Do not tag before the merge, and push no other tag.
 
 Do not push `js-v*` tags. The JavaScript package is frozen at 0.18.1, and
 `.github/workflows/publish-js.yml` will refuse any other version.

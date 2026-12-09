@@ -7,7 +7,7 @@ https://docs.mobs.ws/websocket (raw WebSocket examples are also in the
 
 Do not use this client with a Plans v2 account (Sandbox, Platform or Pro). It retries on every handshake
 refusal, including `409 platform_not_selected` (an account that has not picked a platform yet), so it keeps
-reconnecting until the platform is chosen. It will not be updated. The Python client 0.20.0 (not released yet)
+reconnecting until the platform is chosen. It will not be updated. The Python client 0.20.0
 stops on a 409 and honours `Retry-After`.
 
 The official client is the Python package
