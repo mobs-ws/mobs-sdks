@@ -65,6 +65,7 @@ export function nextBackoff(delay, rand = Math.random) {
 
 // ---- 0.20.0 merge rules, Direct feeds (experimental) book and refusal helpers --------------------------
 
+export const FETCH_TIMEOUT_MS = 15000; // REST backfill and probe timeout
 export const MAX_OLDER_PER_STATION = 12; // superseded reports kept per station (see MetarClient#older)
 export const MAX_RETRY_AFTER_S = 300; // a server's Retry-After above this is clamped (seconds)
 export const CLOSE_AUTH = 4403; // 401/403: the key is not accepted. Stop.
@@ -296,7 +297,7 @@ export function latestUrl(wsUrl, airports, path = "/v1/metar/latest") {
 export async function fetchLatest(wsUrl, token, airports) {
   try {
     const headers = token ? {Authorization: "Bearer " + token} : {};
-    const response = await fetch(latestUrl(wsUrl, airports), {headers});
+    const response = await fetch(latestUrl(wsUrl, airports), {headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)});
     if (!response.ok) return [];
     const body = await response.json();
     return body.data || [];
@@ -313,7 +314,7 @@ export async function fetchDatisLatest(wsUrl, token, icaos) {
   if (!icaos || !icaos.length) return [];
   try {
     const headers = token ? {Authorization: "Bearer " + token} : {};
-    const response = await fetch(datisLatestUrl(wsUrl, icaos), {headers});
+    const response = await fetch(datisLatestUrl(wsUrl, icaos), {headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)});
     if (!response.ok) return [];
     const body = await response.json();
     return body.data || [];
@@ -449,7 +450,7 @@ export class MetarClient {
       }
       this.earlyOn = message.early === "experimental";
       if (this.earlyOn) this.lastEarlyError = null;
-      else this.earlyLatest = {};
+      else this._clearEarly();
       this.planState = message.plan_state && typeof message.plan_state === "object" ? message.plan_state : null;
       this.lag = message.lag && typeof message.lag === "object" ? message.lag : null;
       this._noteDatis(message);
@@ -467,7 +468,7 @@ export class MetarClient {
         // The Direct feeds opt-in was refused (and dropped). Matched on the server's message prefix, which the
         // public docs do not promise: lastError always has the frame whatever the wording.
         this.lastEarlyError = message;
-      } else if (message.code === "forbidden" || message.code === "unavailable") {
+      } else if ((message.code === "forbidden" || message.code === "unavailable") && this.datisSupported !== true) {
         // A server that knows D-ATIS but refused it (no datis scope, or the product is off).
         this.datisSupported = null;
       }
@@ -497,7 +498,9 @@ export class MetarClient {
       const key = rec && typeof rec === "object" ? String(rec.icao || "").toUpperCase() : "";
       const official = key ? this.latest[key] : null;
       const superseded = key ? (this.older[key] || {})[String(rec.obs_time || "")] : null;
-      if ((official && officialCoversEarly(official, rec)) || (superseded && officialCoversEarly(superseded, rec))) {
+      if (!this.earlyEnabled) {
+        // Not opted in (or just opted out and the server's echo is still in flight): ignore the print.
+      } else if ((official && officialCoversEarly(official, rec)) || (superseded && officialCoversEarly(superseded, rec))) {
         // The official report is already held (as latest, or superseded by a later one): an early copy is stale.
       } else if (key && mergeEarly(this.earlyLatest, rec) && this.onEarly) {
         this.onEarly(this.earlyLatest[key]);
@@ -666,11 +669,15 @@ export class MetarClient {
    */
   setEarly(enabled) {
     this.earlyEnabled = Boolean(enabled);
-    if (!this.earlyEnabled) this.earlyLatest = {};
+    if (!this.earlyEnabled) this._clearEarly();
     const ws = this._ws;
     if (ws && ws.readyState === 1) {
       ws.send(JSON.stringify({action: "subscribe", early: enabled ? "experimental" : null}));
     }
+  }
+
+  _clearEarly() {
+    for (const key of Object.keys(this.earlyLatest)) delete this.earlyLatest[key];
   }
 
   requestUsage() {
@@ -806,9 +813,22 @@ export class MetarClient {
       const headers = {};
       if (!isBrowser() && this.token) headers.Authorization = "Bearer " + this.token;
       else if (this.token) target.searchParams.set("token", this.token);
-      const response = await fetch(target.toString(), {headers, redirect: "manual", signal: AbortSignal.timeout(10000)});
+      const ctl = new AbortController();
+      this._probeCtl = ctl;
+      const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
+      let response;
+      try {
+        response = await fetch(target.toString(), {headers, redirect: "manual", signal: ctl.signal});
+      } finally {
+        clearTimeout(timer);
+        if (this._probeCtl === ctl) this._probeCtl = null;
+      }
+      if (this._stopped) return null;
       const status = response.status;
-      if (status < 400 || status === 426) return null;
+      if (status < 400 || status === 426) {
+        try { await response.body?.cancel(); } catch {}
+        return null;
+      }
       let body = {};
       try {
         const parsed = await response.json();
@@ -833,6 +853,9 @@ export class MetarClient {
       };
       if (body.account_url) this.lastError.account_url = body.account_url;
       const stop = refusalCode(status);
+      // Stop only on the server's own JSON refusal. A proxy or bot-check page (HTML, or JSON with no error code)
+      // that answers a plain GET differently from the upgrade is not a reason to give up: record it and retry.
+      if (typeof body.error !== "string") return null;
       return stop === 1006 ? null : stop;
     } catch {
       return null;
@@ -842,6 +865,7 @@ export class MetarClient {
   stop() {
     this._stopped = true;
     if (this._stopTimer) this._stopTimer();
+    if (this._probeCtl) this._probeCtl.abort();
     const ws = this._ws;
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) {
       ws.close(1000, "client stop");
@@ -860,6 +884,8 @@ export class MetarClient {
       let pingTimer = null;
       let pongTimer = null;
       let settled = false;
+      let chain = Promise.resolve();
+      this.lastRefusal = null;
       const finish = (code) => {
         if (settled) return;
         settled = true;
@@ -886,7 +912,6 @@ export class MetarClient {
         return;
       }
       this._ws = ws;
-      this.lastRefusal = null;
       // Records held from an earlier socket are no longer "live": this socket's snapshot or replay may update them
       // (a cached frame still never replaces a live one from this socket).
       for (const held of Object.values(this.latest)) held._live = false;
@@ -923,9 +948,12 @@ export class MetarClient {
           clearTimeout(pongTimer);
           pongTimer = null;
         }
-        const result = this.handleFrame(message);
-        if (result && typeof result.then === "function") result.then(() => this._flushGrantResume());
-        else this._flushGrantResume();
+        // One frame at a time, in arrival order: a resume waits for its REST rows before the next frame is applied,
+        // so the (older) rows cannot overwrite a live frame that arrived while they were in flight.
+        chain = chain
+          .then(() => this.handleFrame(message))
+          .then(() => this._flushGrantResume())
+          .catch(() => {});
       });
 
       ws.addEventListener("close", (event) => {

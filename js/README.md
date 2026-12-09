@@ -12,7 +12,7 @@ import { MetarClient } from "mobs-ws";
 
 const client = new MetarClient({
   airports: ["KLGA", "KJFK"],
-  token: process.env.MOBS_API_KEY,
+  token: process.env.MOBS_API_KEY, // or leave out and set MOBS_TOKEN
   onRecord: (record) => console.log(record.icao, record.raw_metar),
   // A report older than the latest one (a late COR, AWC's copy of an earlier METAR after a SPECI):
   onRevision: (record) => console.log("revision", record.icao, record.obs_time),
@@ -35,7 +35,7 @@ await client.runForever();
 - **Direct feeds (experimental).** Opt in with `new MetarClient({early: true, onEarly})` or `client.setEarly(true)`
   (`false` to turn off). Prints are labeled copies kept in `client.earlyLatest`; they never enter `latest` or
   `onRecord`, are not the AWC print and are never a resolution value (show the `label`). A refusal lands on
-  `client.lastEarlyError`; `client.earlyOn` mirrors what the server echoed.
+  `client.lastEarlyError` (matched on the server's message, which begins "Direct feeds (experimental)"; `lastError` always holds the frame); `client.earlyOn` mirrors what the server echoed.
 - **Not in JS (Python only):** named channels, CLI, HF METAR, `fields=trader` and the print-classification helpers. See the
   [Python package](https://pypi.org/project/mobs-ws/) (`pip install mobs-ws`, Python 3.11+) and the
   [changelog](https://github.com/mobs-ws/mobs-sdks/blob/main/CHANGELOG.md).

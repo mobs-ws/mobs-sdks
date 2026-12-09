@@ -252,7 +252,7 @@ function refusingServer(status, body, headers = {}) {
 }
 
 for (const [status, code] of [[409, "platform_not_selected"], [401, "unauthorized"], [403, "access_expired"]]) {
-  test("runForever stops after one refused handshake: " + status, async () => {
+  test("runForever stops after one refused handshake: " + status, {timeout: 10000}, async () => {
     const {server, seen, port} = await refusingServer(status, {error: code, message: "refused", account_url: "https://mobs.ws/account"});
     try {
       const client = new MetarClient({airports: ["KLGA"], token: "t", url: "ws://127.0.0.1:" + port + "/v1/ws/metar"});
@@ -288,4 +288,169 @@ test("an unreachable server is not a refusal: the probe returns null and the cli
   const client = new MetarClient({airports: ["KLGA"], token: "t", url: "ws://127.0.0.1:9/v1/ws/metar"});
   assert.equal(await client._probeRefusal(), null);
   assert.equal(client.lastRefusal, null);
+});
+
+// ---------------------------------------------------------------- review additions
+
+class FakeWS {
+  static last = null;
+  constructor(url, options) {
+    this.url = url;
+    this.options = options;
+    this.readyState = 0;
+    this.sent = [];
+    this.listeners = {};
+    FakeWS.last = this;
+  }
+  addEventListener(name, fn) { (this.listeners[name] ||= []).push(fn); }
+  emit(name, event = {}) { for (const fn of this.listeners[name] || []) fn(event); }
+  send(text) { this.sent.push(text); }
+  close() { this.readyState = 3; }
+  open() { this.readyState = 1; this.emit("open"); }
+  message(obj) { this.emit("message", {data: JSON.stringify(obj)}); }
+  hangup(code = 1000) { this.readyState = 3; this.emit("close", {code}); }
+}
+const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("opening a socket marks held records (latest and older) not live; a changed snapshot row calls onRecord", async () => {
+  const realWS = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWS;
+  try {
+    const {client, seen} = make();
+    client.handleFrame(frame(rec(T1, V1), 1));
+    client.handleFrame(frame(rec(T2, V2, {report_type: "SPECI"}), 2));
+    assert.equal(client.latest.KLGA._live, true);
+    assert.equal(client.older.KLGA[T1]._live, true);
+    const session = client._session();
+    const ws = FakeWS.last;
+    assert.equal(client.latest.KLGA._live, false);
+    assert.equal(client.older.KLGA[T1]._live, false);
+    ws.open();
+    seen.length = 0;
+    ws.message(frame(rec(T2, V2, {report_type: "SPECI", ingest_age_s: null, platforms_class: {polymarket: {settlement_print: true}}}), 2, {cached: true}));
+    await tick();
+    assert.equal(seen.length, 1);
+    assert.equal(client.latest.KLGA.ingest_age_s, 4);
+    ws.hangup(1000);
+    await session;
+  } finally {
+    globalThis.WebSocket = realWS;
+  }
+});
+
+test("frames after a resume are applied after its REST rows, so a live revision is not overwritten", async () => {
+  const realWS = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWS;
+  try {
+    const {client, seen} = make();
+    let release;
+    client.fetchLatest = () => new Promise((resolve) => { release = () => resolve([rec(T1, V1)]); });
+    client.handleFrame(frame(rec(T1, V1, {ingest_age_s: 1}), 1));
+    const session = client._session();
+    const ws = FakeWS.last;
+    ws.open();
+    ws.message({type: "resume", seq: 1});
+    ws.message(frame(rec(T1, T1 + "/METAR/1", {raw_metar: "METAR KLGA COR"}), 2));
+    await tick();
+    assert.equal(client.latest.KLGA.versions, V1); // the live frame is waiting for the backfill
+    release();
+    await tick();
+    assert.equal(client.latest.KLGA.versions, T1 + "/METAR/1");
+    assert.equal(seen.at(-1).versions, T1 + "/METAR/1");
+    ws.hangup(1000);
+    await session;
+  } finally {
+    globalThis.WebSocket = realWS;
+  }
+});
+
+test("an official SPECI through handleFrame does not retire an early METAR; a later METAR does", () => {
+  const {client} = make({airports: ["CYYZ"], early: true});
+  client.earlyOn = true;
+  client.handleFrame({type: "early_metar_arrived", seq: 1, cached: false, replay: false, early: early()});
+  const speci = {icao: "CYYZ", versions: "2026-12-07T12:07:00+00:00/SPECI/0", obs_time: "2026-12-07T12:07:00+00:00", report_type: "SPECI", raw_metar: "SPECI CYYZ"};
+  client.handleFrame(frame(speci, 2));
+  assert.ok(client.earlyLatest.CYYZ);
+  client.handleFrame(frame({icao: "CYYZ", versions: "2026-12-07T13:00:00+00:00/METAR/0", obs_time: "2026-12-07T13:00:00+00:00", report_type: "METAR", raw_metar: "METAR CYYZ"}, 3));
+  assert.deepEqual(client.earlyLatest, {});
+});
+
+test("early frames are ignored when not opted in; the book is cleared in place", () => {
+  const {client} = make({airports: ["CYYZ"]});
+  client.handleFrame({type: "early_metar_arrived", seq: 1, cached: false, replay: false, early: early()});
+  assert.deepEqual(client.earlyLatest, {});
+  client.setEarly(true);
+  client.handleFrame({type: "early_metar_arrived", seq: 2, cached: false, replay: false, early: early()});
+  const book = client.earlyLatest;
+  assert.ok(book.CYYZ);
+  client.setEarly(false);
+  assert.equal(client.earlyLatest, book);
+  assert.deepEqual(book, {});
+});
+
+test("an unavailable error does not reset a D-ATIS flag that is known to work", () => {
+  const {client} = make();
+  client.datisSupported = true;
+  client.handleFrame({type: "error", code: "unavailable", message: "Something else is off"});
+  assert.equal(client.datisSupported, true);
+});
+
+test("the probe: HTML 403 is recorded but is not a stop; 200 and 426 are not refusals; stop() aborts a slow probe", async () => {
+  const html = await refusingServer(403, "x");
+  html.server.removeAllListeners("request");
+  html.server.on("request", (req, res) => { res.writeHead(403, {"content-type": "text/html"}); res.end("<html>blocked</html>"); });
+  try {
+    const client = new MetarClient({airports: ["KLGA"], token: "t", url: "ws://127.0.0.1:" + html.port + "/v1/ws/metar"});
+    assert.equal(await client._probeRefusal(), null);
+    assert.equal(client.lastRefusal.status, 403);
+    assert.equal(client.lastRefusal.code, null);
+  } finally {
+    html.server.close();
+  }
+  for (const status of [200, 426]) {
+    const ok = await refusingServer(status, {});
+    try {
+      const client = new MetarClient({airports: ["KLGA"], token: "t", url: "ws://127.0.0.1:" + ok.port + "/v1/ws/metar"});
+      assert.equal(await client._probeRefusal(), null);
+      assert.equal(client.lastRefusal, null);
+    } finally {
+      ok.server.close();
+    }
+  }
+  const slow = http.createServer(() => {});
+  await new Promise((resolve) => slow.listen(0, "127.0.0.1", resolve));
+  try {
+    const client = new MetarClient({airports: ["KLGA"], token: "t", url: "ws://127.0.0.1:" + slow.address().port + "/v1/ws/metar"});
+    const started = Date.now();
+    const probe = client._probeRefusal();
+    await tick(50);
+    client.stop();
+    assert.equal(await probe, null);
+    assert.ok(Date.now() - started < 2000);
+  } finally {
+    slow.closeAllConnections();
+    slow.close();
+  }
+});
+
+test("the probe reads a redirect without following it", async () => {
+  const target = await refusingServer(409, {error: "platform_not_selected"});
+  const redirecting = http.createServer((req, res) => { res.writeHead(302, {location: "http://127.0.0.1:" + target.port + "/x"}); res.end(); });
+  await new Promise((resolve) => redirecting.listen(0, "127.0.0.1", resolve));
+  try {
+    const client = new MetarClient({airports: ["KLGA"], token: "t", url: "ws://127.0.0.1:" + redirecting.address().port + "/v1/ws/metar"});
+    assert.equal(await client._probeRefusal(), null);
+    assert.equal(target.seen.length, 0);
+  } finally {
+    redirecting.close();
+    target.server.close();
+  }
+});
+
+test("no banned wording in the JS package", async () => {
+  const fs = await import("node:fs");
+  for (const file of ["../src/index.js", "../README.md", "../package.json"]) {
+    const text = fs.readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.doesNotMatch(text, /metar\.ws|metarws|delayed|\bkma\b|korea|\bmgm\b/i, file);
+  }
 });

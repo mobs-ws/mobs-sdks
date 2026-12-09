@@ -1,11 +1,12 @@
 # MOBS client SDK
 
-Official Python client for the MOBS `/v1/ws/metar` WebSocket.
+Official Python and JavaScript clients for the MOBS `/v1/ws/metar` WebSocket.
 Full documentation: https://docs.mobs.ws/websocket
 
 | Language | Package | Install | Source |
 | --- | --- | --- | --- |
 | Python 3.11+ | [`mobs-ws`](https://pypi.org/project/mobs-ws/) | `pip install mobs-ws` | [`python/`](python/) |
+| JavaScript (Node 22+, browsers) | [`mobs-ws`](https://www.npmjs.com/package/mobs-ws) | `npm install mobs-ws` | [`js/`](js/) |
 
 The client speaks **protocol 4** (snapshot, resume, `awc_confirmed`,
 `station_late` / `station_recovered`, change-only `filter`, parsed `delta`,
