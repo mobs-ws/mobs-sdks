@@ -1,4 +1,4 @@
-"""Python SDK 0.20.0 (not released): Plans v2 refusals, backoff, kalshi/cli, confirm-wins merge, print
+"""Python SDK 0.20.0: Plans v2 refusals, backoff, kalshi/cli, confirm-wins merge, print
 classification helpers, D-ATIS keys and the early book. No server needed."""
 from __future__ import annotations
 
@@ -488,9 +488,9 @@ def test_version_and_exports():
 
 
 def test_no_forbidden_words_or_internal_names_in_the_python_package():
-    word = "de" + "layed"
-    pattern = re.compile(rf"{word}|metar\.ws|metarws|\$\s?\d", re.I)
-    for path in [*(ROOT / "src").rglob("*.py"), ROOT / "README.md", ROOT.parent / "CHANGELOG.md",
+    banned = ["de" + "layed", "metar" + r"\." + "ws", "metar" + "ws", "m" + "gm", "k" + "ma", "ko" + "rea", r"\$\s?\d"]
+    pattern = re.compile("|".join(banned), re.I)
+    for path in [*(ROOT / "src").rglob("*.py"), *(ROOT / "tests").rglob("*.py"), ROOT / "pyproject.toml", ROOT / "README.md", ROOT.parent / "CHANGELOG.md",
                  ROOT.parent / "README.md", ROOT.parent / "js" / "README.md"]:
         text = path.read_text(encoding="utf-8")
         text = text.replace("https://mobs.ws", "").replace("mobs.ws", "")

@@ -119,12 +119,12 @@ setInterval(() => {
 
 The Python package is released from GitHub Actions with no stored registry
 tokens. After this branch is merged to `main`, push an annotated tag
-`python-vX.Y.Z` (for 0.19.0: `python-v0.19.0`). That runs
+`python-vX.Y.Z` (for 0.20.0: `python-v0.20.0`). That runs
 `.github/workflows/publish-python.yml` (PyPI Trusted Publishing). The tag
 version must match `python/pyproject.toml`, or the workflow stops before
 publishing.
 
-Releasing 0.20.0: merge the 0.20.0 pull request to `main`, then push the annotated tag `python-v0.20.0` from the merge commit. Do not tag before the merge, and push no other tag.
+Tag the merge commit on `main`, not a branch, and push no other tag.
 
 Do not push `js-v*` tags. The JavaScript package is frozen at 0.18.1, and
 `.github/workflows/publish-js.yml` will refuse any other version.

@@ -89,7 +89,7 @@ def test_a_refused_opt_in_is_kept_on_last_early_error():
     c = client(early=True)
     c.handle_frame({"type": "subscription_updated", "icaos": ["CYYZ"]})
     refusal = {"type": "error", "code": "not_in_plan", "message": "Direct feeds (experimental) are included in Platform and Pro.",
-               "plan": "sandbox", "platforms": ["polymarket"]}
+               "plan": "sandbox"}
     c.handle_frame(refusal)
     assert c.last_early_error == refusal and c.last_error == refusal and c.early_on is False
     unavailable = {"type": "error", "code": "unavailable", "message": "Direct feeds (experimental) are not available on this server"}

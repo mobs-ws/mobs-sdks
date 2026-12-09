@@ -8,7 +8,8 @@ with jitter (reset after the first message or about 10 s of an open
 socket; the 10 s timer starts when the socket opens), opt-in snapshot
 and resume with since_seq and boot_id, GET /v1/metar/latest on a resume
 fallback (boot_id change, partial, or none), dedupe on icao+versions
-plus icao+obs_time+raw_metar, awc_confirmed last-wins per
+(from 0.20.0 obs_time first, see newer_than; a repeat of a held report
+does not call on_record again), awc_confirmed last-wins per
 (icao, versions), station_late / station_recovered / usage
 handled (seq advances; usage is a point-in-time read), and
 unknown frame types ignored. Filter and delta are opt-in on a
@@ -301,10 +302,21 @@ def merge_record(latest: dict[str, dict], record: dict, *, live: bool = False) -
     held = latest.get(icao)
     if held is None or newer_than(item, held):
         if held is not None and not live and held.get("versions") == item.get("versions"):
-            # A cached copy of the same report: keep fields it lacks (a REST row has no per-socket opt-ins).
+            # A cached copy of the same report: keep fields it lacks (a REST row has no per-socket opt-ins) and
+            # the first live receipt's ``ingest_age_s`` (a snapshot sends null).
             item = {**held, **item}
+            if item.get("ingest_age_s") is None and held.get("ingest_age_s") is not None:
+                item["ingest_age_s"] = held["ingest_age_s"]
         latest[icao] = item
     return latest
+
+
+def _visible(record: dict | None) -> dict | None:
+    """A record without the client's private ``_live`` mark (what a callback sees and what counts as a change)."""
+    return None if record is None else {k: v for k, v in record.items() if k != "_live"}
+
+
+MAX_OLDER_PER_STATION = 12  # superseded reports kept per station (see MetarClient.older)
 
 
 def apply_awc_confirmed(latest: dict[str, dict], message: dict) -> dict:
@@ -655,6 +667,8 @@ def merge_early(early: dict[str, dict], record: dict) -> bool:
     icao = str(record.get("icao") or "").upper()
     if not icao:
         return False
+    if not record.get("obs_time"):
+        return False  # nothing to match against an official report: never kept
     held = early.get(icao)
     if held is not None:
         if record.get("early_versions") == held.get("early_versions"):
@@ -707,6 +721,7 @@ class MetarClient:
         on_cli: Callable[[dict], Any] | None = None,
         on_hf: Callable[[dict], Any] | None = None,
         fields: str | None = None,
+        on_revision: Callable[[dict], Any] | None = None,
     ) -> None:
         self.url = url
         self.token = resolve_token(token)
@@ -768,6 +783,12 @@ class MetarClient:
         self.held_hf: list[str] = []
         self.fields: str | None = _check_fields(fields)
         self.held_fields: str | None = None
+        # 0.20.0: reports older than ``latest`` (a report a later one superseded, a late COR of an earlier report,
+        # AWC's copy of an earlier routine METAR after a SPECI). ``latest`` never goes back to them and ``on_record``
+        # is not called for them; ``on_revision`` is, when one is new or changes. icao -> obs_time -> record,
+        # the newest MAX_OLDER_PER_STATION obs_times per station.
+        self.on_revision = on_revision
+        self.older: dict[str, dict[str, dict]] = {}
         if state:
             self.states.append(str(state).upper())
         if bbox:
@@ -806,6 +827,8 @@ class MetarClient:
             self.early_on = message.get("early") == "experimental"
             if not self.early_on:
                 self.early_latest.clear()
+            else:
+                self.last_early_error = None
             self.held_cli = [str(item).upper() for item in message.get("cli_icaos") or []]
             self.held_hf = [str(item).upper() for item in message.get("hfmetar_icaos") or []]
             self.held_fields = message.get("fields") if isinstance(message.get("fields"), str) else None
@@ -824,8 +847,10 @@ class MetarClient:
             if message.get("code") in {"not_in_plan", "unavailable"} and str(message.get("message") or "").startswith(
                 "Direct feeds (experimental)"
             ):
-                self.last_early_error = message  # the Direct feeds opt-in was refused (and dropped)
-            if message.get("code") in {"forbidden", "unavailable"} and self.datis_supported is not True:
+                # The Direct feeds opt-in was refused (and dropped). Detected by the server's message prefix, which
+                # the public docs do not promise: ``last_error`` always has the frame whatever the wording.
+                self.last_early_error = message
+            elif message.get("code") in {"forbidden", "unavailable"} and self.datis_supported is not True:
                 # The server knows D-ATIS but refused it (no datis scope, or the product is off).
                 self.datis_supported = None
         elif kind == "resume":
@@ -844,10 +869,7 @@ class MetarClient:
             replayed = message.get("replay") is True
             live = message.get("cached") is False  # a replayed frame is a live frame the client missed
             for rec in message.get("data") or []:
-                before = self.latest.get(rec.get("icao") or "")
-                merge_record(self.latest, rec, live=live)
-                drop_early_for(self.early_latest, rec)
-                self._emit(rec.get("icao"), before)
+                self._ingest_metar(rec, live=live)
             if (live or replayed) and message.get("seq") is not None:
                 self._advance_seq(message["seq"])
         elif kind == "early_metar_arrived":
@@ -876,6 +898,7 @@ class MetarClient:
             before = dict(self.latest[icao]) if icao and icao in self.latest else None
             apply_awc_confirmed(self.latest, message)
             self._emit(icao, before)
+            self._confirm_older(message)
         elif kind in {"station_late", "station_recovered", "usage"}:
             if message.get("seq") is not None:
                 self._advance_seq(message["seq"])
@@ -932,10 +955,7 @@ class MetarClient:
 
     def _apply_resume(self, rows: list[dict]) -> None:
         for rec in rows:
-            before = self.latest.get(rec.get("icao") or "")
-            merge_record(self.latest, rec, live=False)
-            drop_early_for(self.early_latest, rec)
-            self._emit(rec.get("icao"), before)
+            self._ingest_metar(rec, live=False)
 
     async def _handle_message(self, message: dict) -> None:
         if message.get("type") == "resume":
@@ -949,11 +969,66 @@ class MetarClient:
             return
         self.handle_frame(message)
 
+    def _ingest_metar(self, rec: dict, *, live: bool) -> None:
+        icao = rec.get("icao") or ""
+        if not icao:
+            return
+        before = self.latest.get(icao)
+        merge_record(self.latest, rec, live=live)
+        now = self.latest.get(icao)
+        if before is not None and now is not before and _obs_time(before) != _obs_time(now):
+            self._keep_older(icao, before)  # a later report superseded it: keep it for its own updates
+        drop_early_for(self.early_latest, rec)
+        self._emit(icao, before)
+        obs, top = _obs_time(rec), _obs_time(now) if now is not None else None
+        if obs is not None and top is not None and obs < top:
+            self._merge_older(icao, rec, live)
+
+    def _keep_older(self, icao: str, record: dict) -> None:
+        obs = _obs_time(record)
+        if obs is None:
+            return
+        bucket = self.older.setdefault(icao, {})
+        if obs not in bucket or newer_than(record, bucket[obs]):
+            bucket[obs] = record
+        for stale in sorted(bucket)[: max(0, len(bucket) - MAX_OLDER_PER_STATION)]:
+            del bucket[stale]
+
+    def _merge_older(self, icao: str, rec: dict, live: bool) -> None:
+        obs = _obs_time(rec)
+        if obs is None:
+            return
+        bucket = self.older.setdefault(icao, {})
+        item = dict(rec)
+        item["_live"] = live
+        held = bucket.get(obs)
+        if held is not None and not newer_than(item, held):
+            return
+        if held is not None and not live and held.get("versions") == item.get("versions"):
+            item = {**held, **item}
+            if item.get("ingest_age_s") is None and held.get("ingest_age_s") is not None:
+                item["ingest_age_s"] = held["ingest_age_s"]
+        bucket[obs] = item
+        for stale in sorted(bucket)[: max(0, len(bucket) - MAX_OLDER_PER_STATION)]:
+            del bucket[stale]
+        if self.on_revision is not None and (held is None or _visible(held) != _visible(item)):
+            self.on_revision(item)
+
+    def _confirm_older(self, message: dict) -> None:
+        icao, versions = message.get("icao"), message.get("versions")
+        for held in (self.older.get(icao) or {}).values() if icao else ():
+            if held.get("versions") != versions or held.get("awc_confirmed") is True:
+                continue
+            before = _visible(held)
+            apply_awc_confirmed({icao: held}, message)
+            if self.on_revision is not None and _visible(held) != before:
+                self.on_revision(held)
+
     def _emit(self, icao: str | None, before: dict | None) -> None:
         if not icao or self.on_record is None:
             return
         held = self.latest.get(icao)
-        if held is not None and held is not before and held != before:
+        if held is not None and held is not before and _visible(held) != _visible(before):
             self.on_record(held)
 
     async def request_usage(self) -> None:
@@ -1239,6 +1314,9 @@ class MetarClient:
                 # may update them (a cached frame still never replaces a live one from this socket).
                 for held in self.latest.values():
                     held["_live"] = False
+                for bucket in self.older.values():
+                    for held in bucket.values():
+                        held["_live"] = False
                 self._session_open = False
                 self._grant_resume_pending = False
                 self._datis_types_pending = False

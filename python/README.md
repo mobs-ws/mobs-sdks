@@ -64,7 +64,7 @@ python -m mobs_ws --airports KNYC,KLGA
 
 ## Plans v2, print classification and Direct feeds (0.20.0)
 
-Needs a server with Plans v2 (the Sandbox, Platform and Pro plans). Everything from 0.19.x keeps working.
+Needs a server with Plans v2 (the Sandbox, Platform and Pro plans). Everything from 0.19.x keeps working except the behavior changes in the CHANGELOG (a 409 ends `run_forever`, `latest` never goes back to an older `obs_time`, a repeated `versions` can call `on_record` again).
 
 - **Handshake refusals.** A `409` (`platform_not_selected`: the account has not picked a platform yet) stops
   `run_forever`: retrying cannot fix it. The reason is on `client.last_refusal` (`status`, `code`, `message`,
@@ -108,18 +108,22 @@ Needs a server with Plans v2 (the Sandbox, Platform and Pro plans). Everything f
 
 ## CLI, kalshi, HF and trader fields (0.20.0)
 
-- `mobs.cli.{icao|kalshi|polymarket-us}` (Platform and Pro; there is no `mobs.cli.polymarket`) and the
+- `mobs.cli.{icao|kalshi|polymarket-us}` (Platform and Pro, for Kalshi and Polymarket US stations; there is no `mobs.cli.polymarket`; CLI frames are not replayed after a resume, so take `fetch_station(..., "cli", icao)` for a snapshot) and the
   kalshi platform channels (`mobs.metar.kalshi`, …). `new_cli_arrived` records are kept per
   (icao, `climate_date`) in `cli_latest` and passed to `on_cli`. `issuance_type` is
   `preliminary`, `final`, or `corrected` (the values changed from the first final for that
   date; a same-value re-issue stays `final`).
-- `new_hfmetar_arrived` readings (Platform and Pro) are kept per icao in `hf_latest` and passed to `on_hf`.
+- `new_hfmetar_arrived` readings (Platform and Pro) are kept per icao in `hf_latest` and passed to `on_hf`. HF is live only: no `seq`, no snapshot, not replayed after a resume. The client keeps the newest reading per station, so an older reading in the same batch reaches `on_frame` only.
 - `MetarClient(..., fields="trader")` (or `await client.set_fields("trader")`) asks the
   server for the trader fields on every record: `revision`, `supersedes`, `change`, `cor`,
   `type_confirmed`, `temp_src`, `temp_c_x10`, `temp_f`, `max_6h_c`, `min_6h_c`, `max_24h_c`,
   `min_24h_c`. A revision is not always a correction: only `change == "cor"` is a COR.
 - `latest` never goes back to an older `obs_time`: a late revision of an earlier report, a
-  snapshot or a backfill does not replace a newer report.
+  snapshot or a backfill does not replace a newer report and does not call `on_record`. Such a report (a late COR,
+  or AWC's copy of an earlier routine METAR after a SPECI) goes to `on_revision` and `client.older` (newest 12
+  `obs_time` per station, keyed by `obs_time`) when it is new to the client or changes.
+- `on_record` fires for a second frame with the same `versions` only when it adds something (the AWC copy after
+  `awc_confirmed`, a confirmed snapshot); a reconnect snapshot that repeats the held report does not.
 
 ## Named channels (0.19.0, server v0.79.0+)
 
@@ -129,7 +133,7 @@ Channels go in a `subscribe` message, not in the handshake query. From
 platform; D-ATIS is Pro only); platform channels are `mobs.metar.polymarket`,
 `mobs.hf.polymarket-us`, `mobs.cli.kalshi`, and so on. Servers of the 0.19.0
 era had Free and Pro plans. `channel_name("metar", "KSEA")` builds
-`mobs.metar.ksea`. `fetch_station` calls `GET /v1/{metar|hf|datis}/{icao}`;
+`mobs.metar.ksea`. `fetch_station` calls `GET /v1/{metar|hf|datis|cli}/{icao}`;
 `fetch_platforms` calls the public `GET /v1/platforms[/{name}]` and sends
 no key.
 
