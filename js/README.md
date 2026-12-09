@@ -30,7 +30,7 @@ await client.runForever();
   yet), 401 and 403, instead of reconnecting forever; read `client.lastRefusal` / `client.lastError` for the reason. 429
   and 503 wait at least `Retry-After`. A WebSocket cannot read the HTTP status of a refused handshake, so after a
   connection that never opened the client sends one plain GET to the same URL with the same key and reads the
-  server's JSON refusal. In a browser that request can be blocked by CORS; then the client retries as before.
+  server's JSON refusal; it stops only on that JSON refusal, and an HTML block page is recorded in `lastRefusal` and retried. In a browser that request can be blocked by CORS; then the client retries as before.
 - **Plan state.** `client.planState` and `client.lag` mirror the last `subscription_updated`.
 - **Direct feeds (experimental).** Opt in with `new MetarClient({early: true, onEarly})` or `client.setEarly(true)`
   (`false` to turn off). Prints are labeled copies kept in `client.earlyLatest`; they never enter `latest` or

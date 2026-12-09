@@ -454,3 +454,49 @@ test("no banned wording in the JS package", async () => {
     assert.doesNotMatch(text, /metar\.ws|metarws|delayed|\bkma\b|korea|\bmgm\b/i, file);
   }
 });
+
+test("a socket that closes with frames still queued finishes them before the session returns", async () => {
+  const realWS = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWS;
+  try {
+    const {client} = make();
+    let release;
+    client.fetchLatest = () => new Promise((resolve) => { release = () => resolve([rec(T1, V1)]); });
+    client.handleFrame(frame(rec(T1, V1), 1));
+    const session = client._session();
+    const ws = FakeWS.last;
+    ws.open();
+    ws.message({type: "resume", seq: 1});
+    ws.message(frame(rec(T1, T1 + "/METAR/1", {raw_metar: "METAR KLGA COR"}), 2));
+    ws.hangup(1006);
+    let done = false;
+    session.then(() => { done = true; });
+    await tick(50);
+    assert.equal(done, false);
+    release();
+    assert.equal(await session, 1006);
+    assert.equal(client.latest.KLGA.versions, T1 + "/METAR/1");
+  } finally {
+    globalThis.WebSocket = realWS;
+  }
+});
+
+test("a throwing onRecord does not stall later frames and is kept in lastCallbackError", async () => {
+  const realWS = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWS;
+  try {
+    let calls = 0;
+    const {client} = make({onRecord: () => { calls += 1; if (calls === 1) throw new Error("boom"); }});
+    const session = client._session();
+    const ws = FakeWS.last;
+    ws.open();
+    ws.message(frame(rec(T1, V1), 1));
+    ws.message(frame(rec(T2, V2, {report_type: "SPECI"}), 2));
+    ws.hangup(1000);
+    await session;
+    assert.equal(calls, 2);
+    assert.equal(client.lastCallbackError.message, "boom");
+  } finally {
+    globalThis.WebSocket = realWS;
+  }
+});

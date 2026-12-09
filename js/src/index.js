@@ -411,6 +411,7 @@ export class MetarClient {
     this.onEarly = onEarly;
     this.lastEarlyError = null; // the last refused Direct feeds opt-in (also on lastError)
     this.lastRefusal = null; // {status, code, message, retry_after_s, body} of the last refused handshake
+    this.lastCallbackError = null; // last error thrown by a callback while a frame was handled
     this.planState = null; // the server's plan_state from the last subscription_updated
     this.lag = null; // the server's per-channel Sandbox lag from the last subscription_updated
     // Reports older than latest (a report a later one superseded, a late COR of an earlier report, AWC's copy of an
@@ -807,22 +808,18 @@ export class MetarClient {
    * and the client retries as before.
    */
   async _probeRefusal() {
+    let ctl = null;
+    let timer = null;
     try {
       const target = new URL(this.handshakeUrl());
       target.protocol = target.protocol === "wss:" || target.protocol === "https:" ? "https:" : "http:";
       const headers = {};
       if (!isBrowser() && this.token) headers.Authorization = "Bearer " + this.token;
       else if (this.token) target.searchParams.set("token", this.token);
-      const ctl = new AbortController();
+      ctl = new AbortController();
       this._probeCtl = ctl;
-      const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
-      let response;
-      try {
-        response = await fetch(target.toString(), {headers, redirect: "manual", signal: ctl.signal});
-      } finally {
-        clearTimeout(timer);
-        if (this._probeCtl === ctl) this._probeCtl = null;
-      }
+      timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
+      const response = await fetch(target.toString(), {headers, redirect: "manual", signal: ctl.signal});
       if (this._stopped) return null;
       const status = response.status;
       if (status < 400 || status === 426) {
@@ -859,6 +856,10 @@ export class MetarClient {
       return stop === 1006 ? null : stop;
     } catch {
       return null;
+    } finally {
+      // The timeout and stop() cover the body read too.
+      if (timer) clearTimeout(timer);
+      if (ctl && this._probeCtl === ctl) this._probeCtl = null;
     }
   }
 
@@ -901,7 +902,9 @@ export class MetarClient {
           this._probeRefusal().then((stop) => resolve(stop == null ? (code == null ? null : code) : stop));
           return;
         }
-        resolve(code == null ? null : code);
+        // A socket that opened returns only after the frames it already received are applied, so they cannot land
+        // after the next socket's data.
+        chain.then(() => resolve(code == null ? null : code));
       };
 
       let ws;
@@ -951,7 +954,11 @@ export class MetarClient {
         // One frame at a time, in arrival order: a resume waits for its REST rows before the next frame is applied,
         // so the (older) rows cannot overwrite a live frame that arrived while they were in flight.
         chain = chain
-          .then(() => this.handleFrame(message))
+          .then(() => (this._stopped ? null : this.handleFrame(message)))
+          .catch((err) => {
+            // A throwing callback must not stall the queue; keep the error where the caller can see it.
+            this.lastCallbackError = err;
+          })
           .then(() => this._flushGrantResume())
           .catch(() => {});
       });

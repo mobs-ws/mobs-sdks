@@ -60,8 +60,8 @@ jobs:
             exit 1
           fi
           git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
-            echo "Tagged commit ${GITHUB_SHA} is not on main; tag the merge commit on main." >&2
+          if ! git rev-list --first-parent FETCH_HEAD | grep -qx "$GITHUB_SHA"; then
+            echo "Tagged commit ${GITHUB_SHA} is not on the first-parent line of main; tag the merge commit on main." >&2
             exit 1
           fi
           # npm view can exit 0 with no output for a version that does not exist: compare the output.
