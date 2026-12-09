@@ -1,8 +1,8 @@
 # Changelog
 
-The official client is the Python package `mobs-ws` on PyPI. The JavaScript package of the same name on npm is frozen at 0.18.1 and is no longer maintained.
+The official clients are the Python package `mobs-ws` on PyPI and the JavaScript package of the same name on npm. The JavaScript package covers a subset of the Python client (see 0.20.0).
 
-## 0.20.0 (Python only; the JS package stays frozen at 0.18.1)
+## 0.20.0
 
 Needs a server with Plans v2 (the Sandbox, Platform and Pro plans) for the new behaviour. CLI channels need a server with `mobs.cli.*`; `fields="trader"` needs the server's trader fields (an older server answers the handshake with HTTP 422); Direct feeds (experimental) need the server to have them switched on. Everything from 0.19.x keeps working except for the behavior changes listed next.
 
@@ -25,11 +25,11 @@ Needs a server with Plans v2 (the Sandbox, Platform and Pro plans) for the new b
 - **`new_cli_arrived`:** kept per (icao, `climate_date`) in `cli_latest` (`merge_cli`: a full-day report beats a preliminary one, then the later `issuance_time`; an identical snapshot copy is ignored) and passed to `on_cli`. CLI frames do not advance `seq` (they are never replayed). `held_cli` mirrors `subscription_updated.cli_icaos`. `issuance_type` `corrected` means the values changed from the first final for that date; a same-value re-issue stays `final`.
 - **`new_hfmetar_arrived`:** kept per icao in `hf_latest` (`merge_hf`, later `obs_time` wins) and passed to `on_hf`. Live only, no `seq`. `held_hf` mirrors `hfmetar_icaos`.
 - **Trader fields (opt-in):** `MetarClient(fields="trader")` adds `fields=trader` to the handshake (and to the resume backfill URL), so records carry `revision`, `supersedes`, `change`, `cor`, `type_confirmed`, `temp_src`, `temp_c_x10`, `temp_f`, `max_6h_c`, `min_6h_c`, `max_24h_c` and `min_24h_c`. `set_fields("trader" | None)` changes it mid-session; `held_fields` mirrors the server's echo. `handshake_url` and `latest_url` take `fields=`; anything other than `"trader"` or `None` raises `ValueError`. A revision is not always a correction: only `change == "cor"` is a COR. Without `fields`, the client sends exactly what 0.19.0 sent.
-- **JS:** unchanged and frozen at 0.18.1. README note only: the frozen client retries on every refusal, including 409, and does not have the merge fix.
+- **JS (npm 0.20.0):** the JS client now has Direct feeds (experimental), the merge rule, `onRevision` / `older`, `planState` and `lag`, and stops on a refused handshake. Wire names are the same as above. Not in JS: named channels, CLI, HF METAR, `fields=trader` and the print-classification helpers (Python only). JS names are camelCase: `new MetarClient({early: true, onEarly, onRevision})`, `setEarly()`, `earlyLatest`, `earlyOn`, `lastEarlyError`, `older`, `planState`, `lag`, `lastRefusal`, `mergeEarly`, `dropEarlyFor`, `officialCoversEarly`, `refusalCode`, `retryWait`, `parseRetryAfter`. Behavior changes from 0.18.1: `runForever()` returns on a 409 `platform_not_selected` and on a 401 or 403 (it retried every refusal before); 429 and 503 wait at least `Retry-After`; `latest` never moves backwards and `onRecord` is not called for an older report (`onRevision` is); a snapshot that only repeats the held report does not call `onRecord` and keeps the held `ingest_age_s`; `lastError` is also set by a handshake refusal. A WebSocket API cannot read the HTTP status of a refused handshake, so after a connection that never opened the client sends one plain GET to the same URL (with the same key) to read the server's JSON refusal; in a browser that request can be blocked by CORS, and then the client retries as before.
 
 ## 0.19.0 (Python only)
 
-Needs server v0.79.0+ (the Free and Pro plans) for channels and the single-station paths. Everything from 0.18.x keeps working unchanged. This release is not published to npm; `js/package.json` stays at 0.18.1.
+Needs server v0.79.0+ (the Free and Pro plans) for channels and the single-station paths. Everything from 0.18.x keeps working unchanged. The JS package is released separately as 0.20.0 (tag `js-v0.20.0`).
 
 - **Channels:** `subscribe_channels` and `unsubscribe_channels` send `{"action": "subscribe"|"unsubscribe", "channels": [...]}` with names `mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}`. `channel_name` builds one. Held channels are restored on reconnect in the first subscribe (with `since_seq` / `boot_id`); `held_channels` mirrors the server's `subscription_updated.channels`. A platform the server echoes in `platforms` because of a metar platform channel is not re-sent as an old `platform` grant.
 - **Plans:** Free takes `mobs.hf.{icao}` (US stations, 5 per account) on 1 connection; Pro takes every product and the platform channels. Kalshi is not a channel (`unknown_platform`).

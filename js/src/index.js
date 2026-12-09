@@ -3,6 +3,9 @@
 // No runtime dependencies: uses the global WebSocket (browser and Node 22+).
 // The token comes only from the caller or the MOBS_TOKEN environment
 // variable. It is never embedded.
+// 0.20.0: Direct feeds (experimental) opt-in (early: true, onEarly, earlyLatest), run stops on a refused handshake
+// (409 platform_not_selected, 401, 403), Retry-After on 429/503, obs_time-first merge, onRevision / older for reports
+// older than latest, planState and lag from subscription_updated. Channels, CLI, HF and trader fields are Python only.
 // 0.18.1: the optional `amended` field on DatisRecord (server v0.46.0+) and
 // corrected record time notes.
 // 0.18.0 (server v0.44.0+): per-station D-ATIS (`datis` option or
@@ -24,6 +27,12 @@ export const ERROR_CODES = Object.freeze([
   "too_many_grants",
   "forbidden",
   "unavailable",
+  // 0.20.0 (Plans v2): plan and channel refusals the server can send on the socket.
+  "unknown_channel",
+  "not_in_plan",
+  "airport_limit",
+  "lag_unavailable",
+  "platform_not_selected",
 ]);
 export const DATIS_TYPES = Object.freeze(["combined", "arr", "dep"]);
 export const DATIS_UNSUPPORTED = "server does not support D-ATIS";
@@ -46,7 +55,7 @@ export function resolveToken(token) {
 }
 
 export function shouldRetry(code) {
-  return code !== 4403;
+  return code !== 4403 && code !== 4409;
 }
 
 export function nextBackoff(delay, rand = Math.random) {
@@ -54,24 +63,76 @@ export function nextBackoff(delay, rand = Math.random) {
   return grown * (0.5 + rand());
 }
 
-function newerThan(incoming, held) {
-  if (incoming.versions !== held.versions) return true;
-  if (
-    incoming.icao !== held.icao ||
-    incoming.obs_time !== held.obs_time ||
-    incoming.raw_metar !== held.raw_metar
-  ) {
+// ---- 0.20.0 merge rules, Direct feeds (experimental) book and refusal helpers --------------------------
+
+export const MAX_OLDER_PER_STATION = 12; // superseded reports kept per station (see MetarClient#older)
+export const MAX_RETRY_AFTER_S = 300; // a server's Retry-After above this is clamped (seconds)
+export const CLOSE_AUTH = 4403; // 401/403: the key is not accepted. Stop.
+export const CLOSE_PLATFORM_NOT_SELECTED = 4409; // 409: the account has no platform yet. Stop.
+
+function obsTime(record) {
+  const value = record && record.obs_time;
+  return typeof value === "string" && value ? value : null;
+}
+
+function revisionOf(record) {
+  const value = record && record.revision;
+  return Number.isInteger(value) ? value : null;
+}
+
+// A record without the client's private _live mark, with keys in a stable order: what counts as a change.
+function stable(value) {
+  if (Array.isArray(value)) return value.map(stable);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) if (key !== "_live") out[key] = stable(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function sameRecord(a, b) {
+  return JSON.stringify(stable(a)) === JSON.stringify(stable(b));
+}
+
+/**
+ * Whether `incoming` replaces `held` (0.20.0). `obs_time` first: an older report never replaces a newer one,
+ * live or not (a late COR or national revision of an earlier report, a snapshot, a replay, an HTTP backfill);
+ * a later report always does. For the same `obs_time` a different `versions` is a new record (a lower
+ * `revision` never replaces a higher one when both carry it). For the same `versions`: a copy with
+ * `awc_confirmed: true` beats one without it (never the reverse), then the later frame wins, except that a
+ * cached frame (snapshot, resume refetch) never replaces a live one from the same socket.
+ */
+export function newerThan(incoming, held) {
+  const mine = obsTime(incoming);
+  const theirs = obsTime(held);
+  if (mine !== null && theirs !== null && mine !== theirs) return mine > theirs;
+  if (incoming.versions !== held.versions) {
+    const revIn = revisionOf(incoming);
+    const revHeld = revisionOf(held);
+    if (revIn !== null && revHeld !== null && revIn !== revHeld) return revIn > revHeld;
     return true;
   }
-  return incoming._live && !held._live;
+  const inConfirmed = incoming.awc_confirmed === true;
+  const heldConfirmed = held.awc_confirmed === true;
+  if (heldConfirmed && !inConfirmed) return false;
+  if (inConfirmed && !heldConfirmed) return true;
+  return Boolean(incoming._live) || !held._live;
 }
 
 export function mergeRecord(latest, record, live = false) {
-  const item = Object.assign({}, record, {_live: live});
+  let item = Object.assign({}, record, {_live: live});
   const icao = item.icao;
   if (!icao) return latest;
   const held = latest[icao];
-  if (!held || newerThan(item, held)) latest[icao] = item;
+  if (!held || newerThan(item, held)) {
+    if (held && !live && held.versions === item.versions) {
+      // A cached copy of the same report: keep fields it lacks and the held ingest_age_s (a snapshot sends null).
+      item = Object.assign({}, held, item);
+      if (item.ingest_age_s == null && held.ingest_age_s != null) item.ingest_age_s = held.ingest_age_s;
+    }
+    latest[icao] = item;
+  }
   return latest;
 }
 
@@ -84,6 +145,73 @@ export function applyAwcConfirmed(latest, message) {
   held.awc_confirmed = true;
   held.awc_confirmed_at = message.awc_confirmed_at;
   return latest;
+}
+
+/** Seconds from a Retry-After header or retry_after_s body value; null when absent or unusable. */
+export function parseRetryAfter(value) {
+  if (value == null) return null;
+  const text = String(value).trim();
+  if (!/^\d+(\.\d+)?$/.test(text)) return null;
+  return Math.min(Number(text), MAX_RETRY_AFTER_S);
+}
+
+/**
+ * The wait (ms) before the next attempt: the jittered backoff `baseMs`, but never less than the server's
+ * Retry-After after a 429 or 503 refusal, plus jitter (up to a quarter of it, at least 1 s).
+ */
+export function retryWait(baseMs, refusal, rand = Math.random) {
+  if (refusal && (refusal.status === 429 || refusal.status === 503) && refusal.retry_after_s) {
+    const wait = Number(refusal.retry_after_s) * 1000;
+    return Math.max(baseMs, wait + rand() * Math.max(1000, 0.25 * wait));
+  }
+  return baseMs;
+}
+
+/** The close code this client makes up for a refused handshake (not a real WebSocket close code), or 1006. */
+export function refusalCode(status) {
+  if (status === 401 || status === 403) return CLOSE_AUTH;
+  if (status === 409) return CLOSE_PLATFORM_NOT_SELECTED;
+  return 1006;
+}
+
+/**
+ * True when `official` is the report `earlyRec` was an early copy of: the same `obs_time`, or a later METAR
+ * (a later SPECI does not retire an early METAR that AWC has not shown yet).
+ */
+export function officialCoversEarly(official, earlyRec) {
+  const mine = obsTime(official);
+  const theirs = obsTime(earlyRec);
+  if (!mine || !theirs) return false;
+  if (mine === theirs) return true;
+  return mine > theirs && String(official.report_type || "METAR").toUpperCase() !== "SPECI";
+}
+
+/**
+ * Keep the newest Direct feeds (experimental) print per icao. Returns true when `early` changed. An early print
+ * never goes into `latest` and is never an official record. A print without `obs_time`, for an older
+ * `obs_time` than the held one, with the held `early_versions`, or with the `early_versions` the held print
+ * superseded, is ignored; otherwise the later frame wins (including one with `supersedes_early`).
+ */
+export function mergeEarly(early, record) {
+  const icao = String((record && record.icao) || "").toUpperCase();
+  if (!icao || !record.obs_time) return false;
+  const held = early[icao];
+  if (held) {
+    if (record.early_versions === held.early_versions) return false;
+    if (held.supersedes_early && record.early_versions === held.supersedes_early) return false;
+    if (String(record.obs_time) < String(held.obs_time || "")) return false;
+  }
+  early[icao] = Object.assign({}, record);
+  return true;
+}
+
+/** Remove the held early print the `official` record replaces. Returns true when one was removed. */
+export function dropEarlyFor(early, official) {
+  const icao = String((official && official.icao) || "").toUpperCase();
+  const held = early[icao];
+  if (!held || !officialCoversEarly(official, held)) return false;
+  delete early[icao];
+  return true;
 }
 
 /**
@@ -143,11 +271,12 @@ export function mergeDatis(latest, record) {
   return true;
 }
 
-export function handshakeUrl(base, airports, {snapshot = true, sinceSeq = null, bootId = null, datis = null, notices = true} = {}) {
+export function handshakeUrl(base, airports, {snapshot = true, sinceSeq = null, bootId = null, datis = null, notices = true, early = false} = {}) {
   const url = new URL(base);
   url.searchParams.set("airports", airports.join(","));
   if (datis && datis.length) url.searchParams.set("datis", datis.join(","));
   if (!notices) url.searchParams.set("notices", "false");
+  if (early) url.searchParams.set("early", "experimental");
   if (snapshot) url.searchParams.set("snapshot", "true");
   if (sinceSeq != null && bootId) {
     url.searchParams.set("since_seq", String(sinceSeq));
@@ -233,6 +362,9 @@ export class MetarClient {
     onDatis = null,
     notices = true,
     onFeedNotice = null,
+    early = false,
+    onEarly = null,
+    onRevision = null,
   } = {}) {
     this.url = url;
     this.token = resolveToken(token);
@@ -271,6 +403,20 @@ export class MetarClient {
     this.notices = [];
     this.onFeedNotice = onFeedNotice;
     this._datisTypesPending = false;
+    // 0.20.0: Direct feeds (experimental), refusals, plan state, and reports older than latest.
+    this.earlyEnabled = Boolean(early);
+    this.earlyOn = false; // what the server last echoed on subscription_updated
+    this.earlyLatest = {};
+    this.onEarly = onEarly;
+    this.lastEarlyError = null; // the last refused Direct feeds opt-in (also on lastError)
+    this.lastRefusal = null; // {status, code, message, retry_after_s, body} of the last refused handshake
+    this.planState = null; // the server's plan_state from the last subscription_updated
+    this.lag = null; // the server's per-channel Sandbox lag from the last subscription_updated
+    // Reports older than latest (a report a later one superseded, a late COR of an earlier report, AWC's copy of an
+    // earlier routine METAR after a SPECI): latest never goes back to them and onRecord is not called for them;
+    // onRevision is, when one is new or changes. icao -> obs_time -> record, newest MAX_OLDER_PER_STATION kept.
+    this.onRevision = onRevision;
+    this.older = {};
     this.fetchLatest = fetchLatest;
     this.fetchDatisLatest = fetchDatisLatest;
     if (state) this.states.push(String(state).toUpperCase());
@@ -286,6 +432,7 @@ export class MetarClient {
       bootId: useResume ? this.bootId : null,
       datis: this.datis,
       notices: this.noticesEnabled,
+      early: this.earlyEnabled,
     });
   }
 
@@ -300,6 +447,11 @@ export class MetarClient {
       if (Array.isArray(message.icaos)) {
         this.heldIcaos = message.icaos.map((item) => String(item).toUpperCase());
       }
+      this.earlyOn = message.early === "experimental";
+      if (this.earlyOn) this.lastEarlyError = null;
+      else this.earlyLatest = {};
+      this.planState = message.plan_state && typeof message.plan_state === "object" ? message.plan_state : null;
+      this.lag = message.lag && typeof message.lag === "object" ? message.lag : null;
       this._noteDatis(message);
       if (this._sessionOpen) this._rememberGrantsFrom(message);
       else if (this.hasGrants()) this._grantResumePending = true;
@@ -308,19 +460,24 @@ export class MetarClient {
       // current seq, and would skip replay frames not yet received.
     } else if (kind === "error") {
       this.lastError = message;
-      // A server that knows D-ATIS but refused it (no datis scope, or the product is off).
-      if (message.code === "forbidden" || message.code === "unavailable") this.datisSupported = null;
+      if (
+        (message.code === "not_in_plan" || message.code === "unavailable") &&
+        String(message.message || "").startsWith("Direct feeds (experimental)")
+      ) {
+        // The Direct feeds opt-in was refused (and dropped). Matched on the server's message prefix, which the
+        // public docs do not promise: lastError always has the frame whatever the wording.
+        this.lastEarlyError = message;
+      } else if (message.code === "forbidden" || message.code === "unavailable") {
+        // A server that knows D-ATIS but refused it (no datis scope, or the product is off).
+        this.datisSupported = null;
+      }
     } else if (kind === "resume") {
       const metar = this.fetchLatest(this.url, this.token, this.heldIcaos.length ? this.heldIcaos : this.airports);
       const datis = message.datis_fallback && this.heldDatis.length
         ? this.fetchDatisLatest(this.url, this.token, this.heldDatis)
         : Promise.resolve([]);
       return Promise.all([metar, datis]).then(([rows, datisRows]) => {
-        for (const rec of rows) {
-          const before = this.latest[rec.icao];
-          mergeRecord(this.latest, rec, false);
-          this._emit(rec.icao, before);
-        }
+        for (const rec of rows) this._ingestMetar(rec, false);
         this._applyDatis(datisRows);
         if (this.onFrame) this.onFrame(message);
       });
@@ -331,14 +488,21 @@ export class MetarClient {
       this.notices = Array.isArray(message.notices) ? message.notices.slice() : [];
       if (this.onFeedNotice) this.onFeedNotice(this.notices);
     } else if (kind === "new_metar_arrived") {
-      const live = message.cached === false && message.replay === false;
       const replayed = message.replay === true;
-      for (const rec of message.data || []) {
-        const before = this.latest[rec.icao];
-        mergeRecord(this.latest, rec, live);
-        this._emit(rec.icao, before);
-      }
+      const live = message.cached === false; // a replayed frame is a live frame the client missed
+      for (const rec of message.data || []) this._ingestMetar(rec, live);
       if ((live || replayed) && message.seq != null) this._advanceSeq(message.seq);
+    } else if (kind === "early_metar_arrived") {
+      const rec = message.early;
+      const key = rec && typeof rec === "object" ? String(rec.icao || "").toUpperCase() : "";
+      const official = key ? this.latest[key] : null;
+      const superseded = key ? (this.older[key] || {})[String(rec.obs_time || "")] : null;
+      if ((official && officialCoversEarly(official, rec)) || (superseded && officialCoversEarly(superseded, rec))) {
+        // The official report is already held (as latest, or superseded by a later one): an early copy is stale.
+      } else if (key && mergeEarly(this.earlyLatest, rec) && this.onEarly) {
+        this.onEarly(this.earlyLatest[key]);
+      }
+      if (message.cached !== true && message.seq != null) this._advanceSeq(message.seq);
     } else if (kind === "awc_confirmed") {
       if (message.seq != null) this._advanceSeq(message.seq);
       const before = message.icao && this.latest[message.icao]
@@ -346,6 +510,7 @@ export class MetarClient {
         : null;
       applyAwcConfirmed(this.latest, message);
       this._emit(message.icao, before);
+      this._confirmOlder(message);
     } else if (kind === "station_late" || kind === "station_recovered" || kind === "usage") {
       if (message.seq != null) this._advanceSeq(message.seq);
       if (kind === "usage") this.lastUsage = message;
@@ -438,8 +603,73 @@ export class MetarClient {
   _emit(icao, before) {
     if (!icao || !this.onRecord) return;
     const held = this.latest[icao];
-    if (held && held !== before && JSON.stringify(held) !== JSON.stringify(before)) {
-      this.onRecord(held);
+    if (held && held !== before && !(before && sameRecord(held, before))) this.onRecord(held);
+  }
+
+  _ingestMetar(rec, live) {
+    const icao = rec && rec.icao;
+    if (!icao) return;
+    const before = this.latest[icao];
+    mergeRecord(this.latest, rec, live);
+    const now = this.latest[icao];
+    if (before && now !== before && obsTime(before) !== obsTime(now)) this._keepOlder(icao, before);
+    dropEarlyFor(this.earlyLatest, rec);
+    this._emit(icao, before);
+    const obs = obsTime(rec);
+    const top = now ? obsTime(now) : null;
+    if (obs !== null && top !== null && obs < top) this._mergeOlder(icao, rec, live);
+  }
+
+  _trimOlder(bucket) {
+    const keys = Object.keys(bucket).sort();
+    for (const stale of keys.slice(0, Math.max(0, keys.length - MAX_OLDER_PER_STATION))) delete bucket[stale];
+  }
+
+  _keepOlder(icao, record) {
+    const obs = obsTime(record);
+    if (obs === null) return;
+    const bucket = this.older[icao] || (this.older[icao] = {});
+    if (!(obs in bucket) || newerThan(record, bucket[obs])) bucket[obs] = record;
+    this._trimOlder(bucket);
+  }
+
+  _mergeOlder(icao, rec, live) {
+    const obs = obsTime(rec);
+    if (obs === null) return;
+    const bucket = this.older[icao] || (this.older[icao] = {});
+    let item = Object.assign({}, rec, {_live: live});
+    const held = bucket[obs];
+    if (held && !newerThan(item, held)) return;
+    if (held && !live && held.versions === item.versions) {
+      item = Object.assign({}, held, item);
+      if (item.ingest_age_s == null && held.ingest_age_s != null) item.ingest_age_s = held.ingest_age_s;
+    }
+    bucket[obs] = item;
+    this._trimOlder(bucket);
+    if (this.onRevision && (!held || !sameRecord(held, item))) this.onRevision(item);
+  }
+
+  _confirmOlder(message) {
+    const bucket = message.icao ? this.older[message.icao] : null;
+    if (!bucket) return;
+    for (const held of Object.values(bucket)) {
+      if (held.versions !== message.versions || held.awc_confirmed === true) continue;
+      const before = Object.assign({}, held);
+      applyAwcConfirmed({[message.icao]: held}, message);
+      if (this.onRevision && !sameRecord(held, before)) this.onRevision(held);
+    }
+  }
+
+  /**
+   * Opt the socket in or out of Direct feeds (experimental), the early prints (Platform and Pro, and only while the
+   * server has them on; a refusal arrives as an error frame on lastError / lastEarlyError). Kept for reconnects.
+   */
+  setEarly(enabled) {
+    this.earlyEnabled = Boolean(enabled);
+    if (!this.earlyEnabled) this.earlyLatest = {};
+    const ws = this._ws;
+    if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({action: "subscribe", early: enabled ? "experimental" : null}));
     }
   }
 
@@ -563,6 +793,52 @@ export class MetarClient {
     }
   }
 
+  /**
+   * After a connection that never opened: GET the handshake URL and read the refusal (status, error, message,
+   * Retry-After). Returns the close code to stop on (4403 for 401/403, 4409 for 409) or null to retry. Sets
+   * lastRefusal and lastError. Never throws. In a browser the request can be blocked by CORS; then it returns null
+   * and the client retries as before.
+   */
+  async _probeRefusal() {
+    try {
+      const target = new URL(this.handshakeUrl());
+      target.protocol = target.protocol === "wss:" || target.protocol === "https:" ? "https:" : "http:";
+      const headers = {};
+      if (!isBrowser() && this.token) headers.Authorization = "Bearer " + this.token;
+      else if (this.token) target.searchParams.set("token", this.token);
+      const response = await fetch(target.toString(), {headers, redirect: "manual", signal: AbortSignal.timeout(10000)});
+      const status = response.status;
+      if (status < 400 || status === 426) return null;
+      let body = {};
+      try {
+        const parsed = await response.json();
+        if (parsed && typeof parsed === "object") body = parsed;
+      } catch {
+        // not JSON: keep the status only
+      }
+      let retry = parseRetryAfter(response.headers.get("retry-after"));
+      if (retry == null) retry = parseRetryAfter(body.retry_after_s);
+      this.lastRefusal = {
+        status,
+        code: typeof body.error === "string" ? body.error : null,
+        message: typeof body.message === "string" ? body.message : null,
+        retry_after_s: retry,
+        body,
+      };
+      this.lastError = {
+        type: "error",
+        code: this.lastRefusal.code || "http_" + status,
+        message: this.lastRefusal.message || "handshake refused",
+        status,
+      };
+      if (body.account_url) this.lastError.account_url = body.account_url;
+      const stop = refusalCode(status);
+      return stop === 1006 ? null : stop;
+    } catch {
+      return null;
+    }
+  }
+
   stop() {
     this._stopped = true;
     if (this._stopTimer) this._stopTimer();
@@ -579,6 +855,7 @@ export class MetarClient {
         return;
       }
       let openedAt = null;
+      let opened = false;
       let sawMessage = false;
       let pingTimer = null;
       let pongTimer = null;
@@ -592,6 +869,12 @@ export class MetarClient {
         if (sawMessage || (openedAt != null && Date.now() - openedAt >= QUIET_OPEN_MS)) {
           this._delay = BACKOFF_START_MS;
         }
+        if (!opened && !this._stopped) {
+          // The WebSocket API hides the HTTP status of a refused handshake (it only reports 1006). Ask the same
+          // URL with a plain GET: the server answers it with the same JSON refusal.
+          this._probeRefusal().then((stop) => resolve(stop == null ? (code == null ? null : code) : stop));
+          return;
+        }
         resolve(code == null ? null : code);
       };
 
@@ -603,11 +886,17 @@ export class MetarClient {
         return;
       }
       this._ws = ws;
+      this.lastRefusal = null;
+      // Records held from an earlier socket are no longer "live": this socket's snapshot or replay may update them
+      // (a cached frame still never replaces a live one from this socket).
+      for (const held of Object.values(this.latest)) held._live = false;
+      for (const bucket of Object.values(this.older)) for (const held of Object.values(bucket)) held._live = false;
       this._sessionOpen = false;
       this._grantResumePending = false;
       this._datisTypesPending = false;
 
       ws.addEventListener("open", () => {
+        opened = true;
         openedAt = Date.now();
         pingTimer = setInterval(() => {
           if (ws.readyState !== 1) return;
@@ -655,7 +944,7 @@ export class MetarClient {
       const code = await this._session();
       if (this._stopped) return;
       if (!shouldRetry(code)) return;
-      const wait = this._delay * (0.5 + Math.random());
+      const wait = retryWait(this._delay * (0.5 + Math.random()), this.lastRefusal);
       this._delay = Math.min(this._delay * 2, BACKOFF_CAP_MS);
       await new Promise((resolve) => {
         const timer = setTimeout(resolve, wait);

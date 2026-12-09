@@ -24,9 +24,10 @@ frame types are ignored, so newer servers stay compatible. Your API key
 is never embedded: pass it in or set `MOBS_TOKEN`.
 
 The JavaScript package [`mobs-ws`](https://www.npmjs.com/package/mobs-ws)
-on npm is no longer maintained. Use the WebSocket API directly (examples
-below, and https://docs.mobs.ws/websocket). The last published JS release
-is 0.18.1; its source remains under [`js/`](js/) for existing installs.
+on npm (source under [`js/`](js/)) is at 0.20.0 once released. It covers Direct feeds
+(experimental), the merge rule, `onRevision`, plan state and lag, and stopping on a refused handshake. Named
+channels, CLI, HF METAR and the trader fields are Python only. You can also use the WebSocket API directly (examples
+below, and https://docs.mobs.ws/websocket).
 
 ## Python
 
@@ -126,8 +127,11 @@ publishing.
 
 Tag the merge commit on `main`, not a branch, and push no other tag.
 
-Do not push `js-v*` tags. The JavaScript package is frozen at 0.18.1, and
-`.github/workflows/publish-js.yml` will refuse any other version.
+The JavaScript package is released the same way: push an annotated tag
+`js-vX.Y.Z` (for 0.20.0: `js-v0.20.0`) on the merge commit on `main`. That runs
+`.github/workflows/publish-js.yml`: the tests, then `npm publish --provenance` through npm trusted
+publishing (OIDC, environment `npm`, no stored token). The tag version must match `js/package.json`, or the
+workflow stops before publishing; a version already on npm is skipped.
 
 ## License
 
