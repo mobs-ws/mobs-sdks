@@ -1,8 +1,8 @@
 # Changelog
 
-The official client is the Python package `mobs-ws` on PyPI. The JavaScript package of the same name on npm is frozen at 0.18.1 and is no longer maintained.
+The official client is the Python package `mobs-ws` on PyPI. There is no JS package; the npm package was removed.
 
-## 0.20.0 (Python only; the JS package stays frozen at 0.18.1)
+## 0.20.0
 
 Needs a server with Plans v2 (the Sandbox, Platform and Pro plans) for the new behaviour. CLI channels need a server with `mobs.cli.*`; `fields="trader"` needs the server's trader fields (an older server answers the handshake with HTTP 422); Direct feeds (experimental) need the server to have them switched on. Everything from 0.19.x keeps working except for the behavior changes listed next.
 
@@ -25,7 +25,7 @@ Needs a server with Plans v2 (the Sandbox, Platform and Pro plans) for the new b
 - **`new_cli_arrived`:** kept per (icao, `climate_date`) in `cli_latest` (`merge_cli`: a full-day report beats a preliminary one, then the later `issuance_time`; an identical snapshot copy is ignored) and passed to `on_cli`. CLI frames do not advance `seq` (they are never replayed). `held_cli` mirrors `subscription_updated.cli_icaos`. `issuance_type` `corrected` means the values changed from the first final for that date; a same-value re-issue stays `final`.
 - **`new_hfmetar_arrived`:** kept per icao in `hf_latest` (`merge_hf`, later `obs_time` wins) and passed to `on_hf`. Live only, no `seq`. `held_hf` mirrors `hfmetar_icaos`.
 - **Trader fields (opt-in):** `MetarClient(fields="trader")` adds `fields=trader` to the handshake (and to the resume backfill URL), so records carry `revision`, `supersedes`, `change`, `cor`, `type_confirmed`, `temp_src`, `temp_c_x10`, `temp_f`, `max_6h_c`, `min_6h_c`, `max_24h_c` and `min_24h_c`. `set_fields("trader" | None)` changes it mid-session; `held_fields` mirrors the server's echo. `handshake_url` and `latest_url` take `fields=`; anything other than `"trader"` or `None` raises `ValueError`. A revision is not always a correction: only `change == "cor"` is a COR. Without `fields`, the client sends exactly what 0.19.0 sent.
-- **JS:** unchanged and frozen at 0.18.1. README note only: the frozen client retries on every refusal, including 409, and does not have the merge fix.
+- **JS:** there is no JS package; the npm package was removed.
 
 ## 0.19.0 (Python only)
 

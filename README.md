@@ -23,10 +23,9 @@ grants of the same kind are restored by snapshot, not replay. Unknown
 frame types are ignored, so newer servers stay compatible. Your API key
 is never embedded: pass it in or set `MOBS_TOKEN`.
 
-The JavaScript package [`mobs-ws`](https://www.npmjs.com/package/mobs-ws)
-on npm is no longer maintained. Use the WebSocket API directly (examples
-below, and https://docs.mobs.ws/websocket). The last published JS release
-is 0.18.1; its source remains under [`js/`](js/) for existing installs.
+The SDK is Python only. There is no JavaScript package: the npm package was removed.
+For JavaScript, use the WebSocket API directly (examples below, and
+https://docs.mobs.ws/websocket).
 
 ## Python
 
@@ -126,8 +125,7 @@ publishing.
 
 Tag the merge commit on `main`, not a branch, and push no other tag.
 
-Do not push `js-v*` tags. The JavaScript package is frozen at 0.18.1, and
-`.github/workflows/publish-js.yml` will refuse any other version.
+There is no JS package; the npm package was removed.
 
 ## License
 
