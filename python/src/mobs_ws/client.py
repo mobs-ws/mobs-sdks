@@ -1683,8 +1683,8 @@ class MetarClient:
                                   detail: str | None = None) -> None:
         """Subscribe forecast stations (`"KLAX"` or a platform name) in their own frame, never mixed with METAR
         channels. `models` (`fcst_models`) and `detail` (`"daily"` or `"hourly"`) apply to every forecast station on
-        this socket and are kept for reconnects, as are the stations; options set at construction go out with the first
-        station frame of each socket. A refusal whose `channels` are all `mobs.fcst.*` (`not_in_plan`, `airport_limit`,
+        this socket and are kept for reconnects, as are the stations; options set at construction go out in a frame
+        of their own before the first stations of each socket. A refusal whose `channels` are all `mobs.fcst.*` (`not_in_plan`, `airport_limit`,
         `invalid_airports`) or the soft `unavailable` with `reason: forecasts_not_live` lands on
         `last_forecast_error` (and `last_error`), which stays until the next forecast error or forecast data. After
         a reconnect, an `invalid_airports` name is not sent again (it is listed in `forecast_dropped`), and a
@@ -1873,6 +1873,11 @@ class MetarClient:
             self._fcst_resend = False
             held = {FCST_PREFIX + icao.lower() for icao in self.held_forecast}
             rest = [name for name in self.forecasts if name not in self._forecast_refused and name not in held]
+            if rest:
+                options = self.forecast_body(None, models=self.fcst_models, detail=self.fcst_detail)
+                if len(options) > 1:  # the refused frame applied nothing, its options included: same options, own frame
+                    await ws.send(json.dumps(options))
+                    self._fcst_opts_sent = True
             for start in range(0, len(rest), FORECAST_CHUNK):
                 await ws.send(json.dumps(self.forecast_body(rest[start:start + FORECAST_CHUNK])))
         if self._forecast_pending and ws is not None:

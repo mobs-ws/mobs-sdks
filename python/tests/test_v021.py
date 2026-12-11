@@ -433,6 +433,22 @@ def test_a_plan_refusal_parks_the_names_and_resends_only_the_rest():
     assert c.forecasts == ["mobs.fcst.klax", "mobs.fcst.kden", "mobs.fcst.ksea"]  # kept, and sent last on a reconnect
 
 
+def test_the_resend_of_a_partly_refused_frame_carries_the_options_again():
+    async def go():
+        c = client(fcst_detail="hourly")
+        c._ws = Ws()
+        c.handle_frame({"type": "subscription_updated", "icaos": ["KNYC"], "fcst_icaos": []})
+        await c._flush_grant_resume()
+        await c.subscribe_forecasts(["KLAX", "KBAD"], models=["gfs"])  # one frame with both options
+        c._ws.sent.clear()
+        c.handle_frame({"type": "error", "code": "invalid_airports", "message": "m", "icaos": ["KBAD"], "channels": ["mobs.fcst.kbad"]})
+        await c._flush_grant_resume()
+        return c._ws.sent
+
+    assert run(go()) == [{"action": "subscribe", "fcst_models": ["gfs"], "fcst_detail": "hourly"},
+                         {"action": "subscribe", "channels": ["mobs.fcst.klax"]}]
+
+
 def test_forecast_names_are_checked_before_the_metar_frame_goes_out():
     async def go():
         c = client()
