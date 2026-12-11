@@ -479,7 +479,7 @@ def test_set_early_sends_the_subscribe_and_is_kept_for_reconnects():
 
 
 def test_version_and_exports():
-    assert mobs_ws.__version__ == "0.20.0"
+    assert mobs_ws.__version__ == "0.21.0"
     for name in mobs_ws.__all__:
         assert hasattr(mobs_ws, name), name
     assert len(set(mobs_ws.__all__)) == len(mobs_ws.__all__)

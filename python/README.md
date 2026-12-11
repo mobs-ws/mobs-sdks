@@ -62,6 +62,34 @@ asyncio.run(main())
 python -m mobs_ws --airports KNYC,KLGA
 ```
 
+## Forecasts (0.21.0, server with forecasts)
+
+Model guidance for a station and day, from three global models (`gfs`, `ecmwf`, `icon`). It is not an observation, not an official forecast and not an official settlement source, and MOBS is not affiliated with any platform. Every record carries an `attribution` line: show it wherever you show the values. Needs a plan with forecasts; ask the server, not the SDK, which models are live (`forecast_runs()`).
+
+```python
+from mobs_ws import MetarClient, forecast
+
+client = MetarClient(
+    ["KNYC"],
+    token="...",
+    forecasts=["KLAX", "polymarket"],      # ICAO codes or kalshi / polymarket / polymarket-us
+    fcst_models=["gfs", "ecmwf"],          # default: every model the server serves
+    fcst_detail="daily",                   # "hourly" adds the hourly list
+    on_forecast=lambda rec: print(rec["station"], rec["model"], rec["days"][0]["tmax_c"]),
+    on_forecast_run=lambda m: print("run ready", m["model"], m["run_time"]),
+)
+
+# later, on a running client: its own frame, METAR subscriptions are untouched
+await client.subscribe(forecasts=["KSEA"], fcst_models=["icon"])
+
+records = forecast("https://mobs.ws", token, ["KLAX", "KSEA"], models=["gfs"])   # REST, list[ForecastRecord]
+```
+
+- `forecast_latest[(station, model)]` is the newest run held; use `ForecastRecord.from_dict(record)` for a typed view (`record.day("2026-12-11")`, `record.key`, `record.grid`). Temperatures are strings, as sent.
+- `new_forecast_arrived` does not advance `seq`, is never replayed and is not in `latest` or `on_record`; a repeat or older run is ignored. After a reconnect the stations are subscribed again in their own frame and the server sends the newest run.
+- A refusal (`not_in_plan`, `airport_limit`, `invalid_airports`, or `unavailable` with `reason: forecasts_not_live`) is on `client.last_forecast_error`. METAR keeps working.
+- `forecast_history(url, token, "KLAX", model="gfs", limit=10)` lists earlier runs; `forecast_runs(url)` tells which models are live (no key needed for the state).
+
 ## Plans v2, print classification and Direct feeds (0.20.0)
 
 Needs a server with Plans v2 (the Sandbox, Platform and Pro plans). Everything from 0.19.x keeps working except the behavior changes in the CHANGELOG (a 409 ends `run_forever`, `latest` never goes back to an older `obs_time`, a repeated `versions` can call `on_record` again).

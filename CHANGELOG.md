@@ -2,6 +2,17 @@
 
 The official client is the Python package `mobs-ws` on PyPI. There is no JS package; the npm package was removed.
 
+## 0.21.0 (Python only)
+
+Needs a server with forecasts turned on for the new calls (a server without them ignores the new frames and keys, and answers the REST calls 404 or 503). Everything from 0.20.x keeps working unchanged: no existing call, field or default changed. This release is not published by this pull request.
+
+- **Types:** `ForecastRecord` (one station, one model, one run) with `ForecastDay`, `ForecastHour` and `ForecastGrid`; `from_dict` and `to_dict` in the server's shape, hashable, `ForecastRecord.key` is the server's dedupe key (station, model, run_time, revision) and `ForecastRecord.day(date, basis)` finds a day. Temperatures are strings as sent. Show `attribution` wherever you show the values.
+- **Subscribe:** `subscribe(forecasts=["KLAX", "polymarket"], fcst_models=["gfs", "ecmwf", "icon"], fcst_detail="daily")` (and `subscribe_forecasts` / `unsubscribe_forecasts`, and the same keys on the constructor). The forecast subscribe is always its own frame: it never shares a frame with METAR icaos, grants or channels, it is never in the handshake, and `subscribe_channels` splits a `mobs.fcst.*` name out of a mixed list. Forecast stations, models and detail are sent again, in their own frame, after the first `subscription_updated` of every reconnect.
+- **Frames:** `new_forecast_arrived` keeps the newest run per (station, model) in `forecast_latest` and calls `on_forecast` once per new run or revision (a repeated or older copy, a snapshot included, is ignored; the same run again with `hourly` replaces a daily copy). `forecast_run_ready` is kept per model in `forecast_runs` and passed to `on_forecast_run`. Forecast frames never touch `seq`, `latest`, `older` or `on_record`. `held_forecast`, `held_fcst_models` and `held_fcst_detail` mirror `subscription_updated`. A refused forecast subscribe (`not_in_plan`, `airport_limit`, `invalid_airports`, `bad_request`, or `unavailable` with `reason: forecasts_not_live`) is on `last_forecast_error` (and `last_error`) and does not change D-ATIS or Direct feeds state.
+- **REST:** `forecast(url, token, airports=[...] | platform=..., models=, detail=)` returns `list[ForecastRecord]`; `forecast_history(url, token, icao, model=, limit=)` and `forecast_runs(url, token=None)` return the body. `forecast_url` builds the address. All raise `MobsHTTPError` on a non-200 answer.
+- **Old frames and old clients:** an unknown frame type is still ignored (and still reaches `on_frame`). A 0.20.0 client given a server's forecast frames ignores them.
+- **Not in this release:** no JS change (there is no JS package), no tag, no PyPI publish.
+
 ## 0.20.0
 
 Needs a server with Plans v2 (the Sandbox, Platform and Pro plans) for the new behaviour. CLI channels need a server with `mobs.cli.*`; `fields="trader"` needs the server's trader fields (an older server answers the handshake with HTTP 422); Direct feeds (experimental) need the server to have them switched on. Everything from 0.19.x keeps working except for the behavior changes listed next.
