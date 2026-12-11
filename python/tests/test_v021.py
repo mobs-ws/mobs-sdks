@@ -36,7 +36,7 @@ def day(date="2026-12-11", basis="local", **kw):
 
 
 def fc(**kw):
-    out = {"station": "KLAX", "model": "gfs", "source": "noaa-gfs", "run_time": "2026-12-11T06:00:00+00:00",
+    out = {"station": "KLAX", "model": "gfs", "source": "aws", "run_time": "2026-12-11T06:00:00+00:00",
            "receipt_time": "2026-12-11T09:31:12.481+00:00", "run_age_s": 120, "revision": 0, "supersedes": None,
            "change": "new_run", "horizon_h": 168,
            "grid": {"lat": "33.94", "lon": "-118.41", "km": "4.2", "interp": "bilinear", "station_elev_m": 38,
@@ -128,8 +128,8 @@ def test_forecast_channel_names():
 
 
 def test_forecast_url_and_validation():
-    url = forecast_url("wss://mobs.ws/v1/ws/metar", ["klax", "kjfk"], models=["gfs", "ECMWF"], detail="hourly")
-    assert url == "https://mobs.ws/v1/forecast/latest?airports=KLAX%2CKJFK&models=gfs%2Cecmwf&detail=hourly"
+    url = forecast_url("wss://mobs.ws/v1/ws/metar", ["klax", "kjfk"], models=["gfs", "ICON"], detail="hourly")
+    assert url == "https://mobs.ws/v1/forecast/latest?airports=KLAX%2CKJFK&models=gfs%2Cicon&detail=hourly"
     assert forecast_url("https://mobs.ws", platform="polymarket-us") == "https://mobs.ws/v1/forecast/latest?platform=polymarket-us"
     with pytest.raises(ValueError):
         forecast_url("https://mobs.ws")
@@ -250,16 +250,120 @@ def test_forecast_channels_given_to_subscribe_channels_never_share_a_frame_with_
         c._ws = Ws()
         await c.subscribe_channels(["mobs.metar.kjfk", "mobs.fcst.kjfk", "mobs.hf.kjfk"])
         await c.unsubscribe_channels(["mobs.fcst.kjfk", "mobs.metar.kjfk"])
+        await c.subscribe_channels([])  # as before 0.21.0: an (empty) channels frame is still sent
+        await c.subscribe_channels(["mobs.fcst.ksea"])  # only forecast names: no METAR frame
         return c
 
     c = run(go())
-    assert c._ws.sent == [{"action": "subscribe", "channels": ["mobs.fcst.kjfk"]},
-                          {"action": "subscribe", "channels": ["mobs.metar.kjfk", "mobs.hf.kjfk"]},
+    assert c._ws.sent == [{"action": "subscribe", "channels": ["mobs.metar.kjfk", "mobs.hf.kjfk"]},
+                          {"action": "subscribe", "channels": ["mobs.fcst.kjfk"]},  # the METAR frame goes first
+                          {"action": "unsubscribe", "channels": ["mobs.metar.kjfk"]},
                           {"action": "unsubscribe", "channels": ["mobs.fcst.kjfk"]},
-                          {"action": "unsubscribe", "channels": ["mobs.metar.kjfk"]}]
-    assert c.channels == ["mobs.hf.kjfk"] and c.forecasts == []
+                          {"action": "subscribe", "channels": []},
+                          {"action": "subscribe", "channels": ["mobs.fcst.ksea"]}]
+    assert c.channels == ["mobs.hf.kjfk"] and c.forecasts == ["mobs.fcst.ksea"]
 
 
+def test_subscribe_and_unsubscribe_take_forecast_names_out_of_a_channels_argument():
+    async def go():
+        c = client()
+        c._ws = Ws()
+        await c.subscribe(["KJFK"], channels=["mobs.fcst.kjfk", "mobs.metar.kjfk"])
+        await c.subscribe(channels=["mobs.fcst.klax"])  # forecast names only: no METAR frame at all
+        await c.unsubscribe(channels=["mobs.fcst.klax", "mobs.metar.kjfk"], icaos=None)
+        await c.unsubscribe(forecasts=["KJFK"])
+        return c
+
+    c = run(go())
+    assert c._ws.sent == [
+        {"action": "subscribe", "icaos": ["KJFK"], "channels": ["mobs.metar.kjfk"]},
+        {"action": "subscribe", "channels": ["mobs.fcst.kjfk"]},
+        {"action": "subscribe", "channels": ["mobs.fcst.klax"]},
+        {"action": "unsubscribe", "channels": ["mobs.metar.kjfk"]},
+        {"action": "unsubscribe", "channels": ["mobs.fcst.klax"]},
+        {"action": "unsubscribe", "channels": ["mobs.fcst.kjfk"]},
+    ]
+    for frame in c._ws.sent:
+        names = frame.get("channels", [])
+        assert all(n.startswith("mobs.fcst.") for n in names) or not any(n.startswith("mobs.fcst.") for n in names)
+
+
+def test_a_single_string_is_one_station_and_a_generator_is_read_once():
+    async def go():
+        c = client()
+        c._ws = Ws()
+        await c.subscribe(forecasts="KLAX", fcst_models=(m for m in ["gfs"]))
+        await c.subscribe_forecasts((s for s in ["KSEA"]))
+        return c
+
+    c = run(go())
+    assert c._ws.sent == [{"action": "subscribe", "channels": ["mobs.fcst.klax"], "fcst_models": ["gfs"]},
+                          {"action": "subscribe", "channels": ["mobs.fcst.ksea"]}]
+
+
+def test_on_reconnect_forecasts_come_after_the_metar_resume_in_their_own_frames_in_chunks():
+    async def go():
+        c = client(forecasts=[f"K{i:03d}" for i in range(120)], fcst_models=["gfs", "icon"], fcst_detail="daily")
+        c.platforms = ["kalshi"]
+        c.seq, c.boot_id = 9, "boot"
+        c._ws = Ws()
+        c.handle_frame({"type": "subscription_updated", "icaos": ["KNYC"]})
+        assert c._forecast_pending is True and c._grant_resume_pending is True
+        await c._flush_grant_resume()
+        return c
+
+    c = run(go())
+    kinds = ["fcst" if any(k.startswith("fcst") or "mobs.fcst." in json.dumps(f) for k in f) else "metar" for f in c._ws.sent]
+    assert kinds == ["metar", "fcst", "fcst", "fcst", "fcst"], kinds
+    options, *stations = c._ws.sent[1:]
+    assert options == {"action": "subscribe", "fcst_models": ["gfs", "icon"], "fcst_detail": "daily"}
+    assert [len(f["channels"]) for f in stations] == [50, 50, 20] and all(set(f) == {"action", "channels"} for f in stations)
+    assert c._ws.sent[0].get("platform") == "kalshi"
+
+
+def test_a_client_with_options_but_no_stations_sends_no_forecast_frame_on_connect():
+    c = client(fcst_detail="hourly")
+    assert c.forecast_reconnect_bodies() == []
+    c.handle_frame({"type": "subscription_updated", "icaos": ["KNYC"]})
+    assert c._forecast_pending is False
+
+
+def test_a_refused_name_is_dropped_so_it_does_not_cost_the_others_on_every_reconnect():
+    c = client(forecasts=["KLAX", "polymarket", "KSEA"])
+    refusal = {"type": "error", "code": "airport_limit", "message": "m", "icaos": ["KAUS"],
+               "channels": ["mobs.fcst.polymarket"]}
+    c.handle_frame(refusal)
+    assert c.last_forecast_error == refusal and c.forecasts == ["mobs.fcst.klax", "mobs.fcst.ksea"]
+    assert c.forecast_reconnect_bodies() == [{"action": "subscribe", "channels": ["mobs.fcst.klax", "mobs.fcst.ksea"]}]
+    c.handle_frame({"type": "subscription_updated", "icaos": ["KNYC"], "fcst_icaos": ["KLAX"]})
+    assert c.last_forecast_error is None  # the next update that holds forecast stations clears it
+    soft = {"type": "error", "code": "unavailable", "reason": "forecasts_not_live", "message": "m", "channels": ["mobs.fcst.klax"]}
+    c.handle_frame(soft)
+    assert c.forecasts == ["mobs.fcst.klax", "mobs.fcst.ksea"]  # soft: the subscribe still applies, nothing dropped
+
+
+def test_a_mixed_channel_list_is_not_a_forecast_refusal():
+    c = client(datis=["KJFK"])
+    c.datis_supported = True
+    mixed = {"type": "error", "code": "not_in_plan", "message": "m", "channels": ["mobs.metar.kjfk", "mobs.fcst.kjfk"]}
+    c.handle_frame(mixed)
+    assert c.last_forecast_error is None and c.last_error == mixed
+
+
+def test_a_frame_whose_data_is_one_object_is_still_read():
+    got = []
+    c = client(on_forecast=got.append)
+    c.handle_frame({"type": "new_forecast_arrived", "data": fc()})
+    assert len(got) == 1 and got[0]["station"] == "KLAX"
+
+
+def test_merge_edge_cases_the_review_found():
+    latest = {}
+    assert merge_forecast(latest, fc(revision=None)) is True
+    assert merge_forecast(latest, fc(revision=0)) is True  # a missing revision is the lowest
+    assert merge_forecast(latest, fc(run_time="2026-12-11T06:00:00Z", revision=0)) is False  # Z is the same instant
+    assert merge_forecast(latest, fc(run_time="2026-12-11T05:00:00Z")) is False
+    assert merge_forecast(latest, fc(run_time="2026-12-11T12:00:00Z")) is True
 def test_the_handshake_and_the_metar_reconnect_frames_never_carry_forecasts():
     c = client(forecasts=["KLAX"], fcst_models=["gfs"], fcst_detail="hourly")
     c.channels = ["mobs.metar.kjfk"]
@@ -330,7 +434,7 @@ def test_unknown_frames_are_still_ignored_and_reach_on_frame():
 # ---- a real socket: own frame, reconnect, unknown frames ------------------------------------------------
 
 
-def test_over_a_socket_forecasts_resubscribe_after_a_reconnect_in_their_own_frame():
+def test_over_a_socket_forecasts_resubscribe_after_a_reconnect_in_their_own_frames():
     received: list[list[dict]] = []
     sessions: list[int] = []
 
@@ -344,7 +448,12 @@ def test_over_a_socket_forecasts_resubscribe_after_a_reconnect_in_their_own_fram
             async for text in ws:
                 body = json.loads(text)
                 mine.append(body)
-                if "channels" in body:
+                if "mobs.fcst.kbad" in body.get("channels", []):  # refused as a whole, like the server does
+                    await ws.send(json.dumps({"type": "error", "code": "invalid_airports", "message": "no forecast",
+                                              "icaos": ["KBAD"], "channels": ["mobs.fcst.kbad"]}))
+                    await asyncio.sleep(0.2)  # let the client read the refusal before the socket goes
+                    await ws.close()
+                elif "channels" in body:
                     await ws.send(json.dumps(arrived(fc(revision=len(sessions) - 1))))
                     await ws.send(json.dumps({"type": "forecast_run_ready", "model": "gfs",
                                               "run_time": "2026-12-11T06:00:00+00:00", "stations": 1, "seq": 9}))
@@ -357,18 +466,103 @@ def test_over_a_socket_forecasts_resubscribe_after_a_reconnect_in_their_own_fram
         async with serve(server_handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
             c = MetarClient(["KNYC"], token="t", url=f"ws://127.0.0.1:{port}/v1/ws/metar", snapshot=False, resume=False,
-                            forecasts=["KLAX"], fcst_models=["gfs"], fcst_detail="daily")
+                            forecasts=["KLAX", "KBAD"], fcst_models=["gfs"], fcst_detail="daily")
             c.on_forecast_run = lambda m: c.stop() if len(sessions) == 2 else None
             await asyncio.wait_for(c.run_forever(), timeout=20)
             return c
 
     c = asyncio.run(go())
     assert len(sessions) == 2
-    want = {"action": "subscribe", "channels": ["mobs.fcst.klax"], "fcst_models": ["gfs"], "fcst_detail": "daily"}
-    for frames in received:
-        assert want in frames
-        assert not any("fcst_models" in f for f in frames if f is not want and f != want)
+    options = {"action": "subscribe", "fcst_models": ["gfs"], "fcst_detail": "daily"}
+    first, second = received
+    # Session 1: the options, then the stations in one frame; KBAD is refused as a whole and dropped.
+    assert first[0] == options and first[1] == {"action": "subscribe", "channels": ["mobs.fcst.klax", "mobs.fcst.kbad"]}
+    # Session 2 (after the refusal): KBAD is not sent again, and KLAX still is.
+    assert second[0] == options and second[1] == {"action": "subscribe", "channels": ["mobs.fcst.klax"]}
+    assert c.forecasts == ["mobs.fcst.klax"] and c.last_forecast_error["code"] == "invalid_airports"
     assert c.forecast_latest[("KLAX", "gfs")]["revision"] == 1 and c.seq is None
+    for frames in received:
+        assert all("icaos" not in f and "since_seq" not in f for f in frames)
+
+
+def test_over_a_socket_a_platform_grant_is_resumed_before_the_forecast_frames():
+    received: list[dict] = []
+
+    async def server_handler(ws):
+        await ws.send(json.dumps({"type": "subscription_updated", "icaos": ["KNYC"]}))
+        try:
+            async for text in ws:
+                received.append(json.loads(text))
+                if len(received) >= 3:
+                    await ws.close()
+        except Exception:
+            pass
+
+    async def go():
+        async with serve(server_handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            c = MetarClient(["KNYC"], token="t", url=f"ws://127.0.0.1:{port}/v1/ws/metar", snapshot=False, resume=False,
+                            forecasts=["KLAX"], fcst_models=["gfs"])
+            c.platforms = ["polymarket"]
+            c._session_open = False
+            task = asyncio.create_task(c.run_forever())
+            for _ in range(200):
+                if len(received) >= 3:
+                    break
+                await asyncio.sleep(0.05)
+            c.stop()
+            await asyncio.wait_for(task, timeout=10)
+
+    asyncio.run(go())
+    assert received[0].get("platform") == "polymarket" and not any(k.startswith("fcst") for k in received[0])
+    assert received[1] == {"action": "subscribe", "fcst_models": ["gfs"]}
+    assert received[2] == {"action": "subscribe", "channels": ["mobs.fcst.klax"]}
+
+
+def test_url_checks_from_the_review():
+    assert forecast_url("https://mobs.ws", ["klax", "KLAX", " kjfk "]).endswith("airports=KLAX%2CKJFK")
+    assert forecast_url("https://mobs.ws", "klax").endswith("airports=KLAX")  # one string is one station
+    for bad in (["KLAX,KJFK"], [""], ["KLA"], ["K LAX"]):
+        with pytest.raises(ValueError):
+            forecast_url("https://mobs.ws", bad)
+    assert forecast_url("https://mobs.ws", platform="polymarket_com").endswith("platform=polymarket")  # the SDK's own slug
+    assert forecast_url("https://mobs.ws", platform="polymarket_us").endswith("platform=polymarket-us")
+    assert "models=new-model" in forecast_url("https://mobs.ws", ["KLAX"], models=["new-model"])
+
+
+def test_the_token_goes_in_an_unredirected_header_and_never_in_the_url(monkeypatch):
+    from mobs_ws import client as mod
+
+    seen = []
+
+    class Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"data": []}'
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", lambda request, timeout: seen.append(request) or Resp())
+    assert forecast("https://mobs.ws", "secret-token", ["KLAX"]) == []
+    request = seen[0]
+    assert "Authorization" not in request.headers  # the normal headers are the ones a redirect copies
+    assert request.unredirected_hdrs["Authorization"] == "Bearer secret-token"
+    assert "secret-token" not in request.full_url
+
+
+def test_a_bool_is_not_a_step_count_and_a_repeated_run_ready_is_quiet():
+    assert ForecastDay.from_dict({"date": "d", "basis": "local", "step_h": True, "samples": False}).step_h is None
+    runs = []
+    c = client(on_forecast_run=runs.append)
+    ready = {"type": "forecast_run_ready", "model": "gfs", "run_time": "2026-12-11T06:00:00+00:00", "stations": 5}
+    c.handle_frame(ready)
+    c.handle_frame(dict(ready))  # the server may repeat a run_time
+    assert len(runs) == 1
 
 
 # ---- package hygiene ------------------------------------------------------------------------------------
@@ -380,9 +574,12 @@ def test_exports():
     assert "fcst" not in mobs_ws.CHANNEL_PRODUCTS  # station_url keeps its four METAR products
 
 
-def test_no_banned_words_in_the_forecast_surface():
+def test_no_banned_words_or_agency_names_in_the_forecast_surface():
     banned = ["de" + "layed", "coming " + "soon", "metar" + r"\." + "ws", "metar" + "ws", r"\$\s?\d"]
     pattern = re.compile("|".join(banned), re.I)
+    agencies = re.compile(r"\b(?:N" + "WS|NO" + "AA|NC" + "EP|DW" + "D|ECM" + "WF|Deu" + "tscher)\\b")  # case-sensitive
     for path in [ROOT / "src" / "mobs_ws" / "client.py", Path(__file__), ROOT / "README.md", ROOT.parent / "CHANGELOG.md"]:
         text = path.read_text(encoding="utf-8").replace("https://mobs.ws", "").replace("mobs.ws", "")
         assert not pattern.findall(text), path.name
+        if path.name in {"client.py", "test_v021.py"}:
+            assert not agencies.findall(text), (path.name, agencies.findall(text))

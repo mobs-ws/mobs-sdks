@@ -67,28 +67,37 @@ python -m mobs_ws --airports KNYC,KLGA
 Model guidance for a station and day, from three global models (`gfs`, `ecmwf`, `icon`). It is not an observation, not an official forecast and not an official settlement source, and MOBS is not affiliated with any platform. Every record carries an `attribution` line: show it wherever you show the values. Needs a plan with forecasts; ask the server, not the SDK, which models are live (`forecast_runs()`).
 
 ```python
+import asyncio
 from mobs_ws import MetarClient, forecast
+
+
+def show(rec):  # a callback that raises ends run_forever: keep it small
+    day = rec["days"][0] if rec["days"] else None
+    print(rec["station"], rec["model"], day["tmax_c"] if day else None, "|", rec["attribution"])
+
 
 client = MetarClient(
     ["KNYC"],
     token="...",
-    forecasts=["KLAX", "polymarket"],      # ICAO codes or kalshi / polymarket / polymarket-us
+    forecasts=["KLAX", "KSEA"],            # ICAO codes or kalshi / polymarket / polymarket-us (a platform is many stations)
     fcst_models=["gfs", "ecmwf"],          # default: every model the server serves
     fcst_detail="daily",                   # "hourly" adds the hourly list
-    on_forecast=lambda rec: print(rec["station"], rec["model"], rec["days"][0]["tmax_c"]),
+    on_forecast=show,
     on_forecast_run=lambda m: print("run ready", m["model"], m["run_time"]),
 )
 
-# later, on a running client: its own frame, METAR subscriptions are untouched
-await client.subscribe(forecasts=["KSEA"], fcst_models=["icon"])
+# later, on a running client: its own frame, the METAR subscriptions are untouched.
+# Note: fcst_models and fcst_detail apply to every forecast station on the socket.
+await client.subscribe(forecasts=["KDEN"], fcst_models=["icon"])
 
-records = forecast("https://mobs.ws", token, ["KLAX", "KSEA"], models=["gfs"])   # REST, list[ForecastRecord]
+records = await asyncio.to_thread(forecast, "https://mobs.ws", token, ["KLAX", "KSEA"], models=["gfs"])  # REST
 ```
 
 - `forecast_latest[(station, model)]` is the newest run held; use `ForecastRecord.from_dict(record)` for a typed view (`record.day("2026-12-11")`, `record.key`, `record.grid`). Temperatures are strings, as sent.
-- `new_forecast_arrived` does not advance `seq`, is never replayed and is not in `latest` or `on_record`; a repeat or older run is ignored. After a reconnect the stations are subscribed again in their own frame and the server sends the newest run.
-- A refusal (`not_in_plan`, `airport_limit`, `invalid_airports`, or `unavailable` with `reason: forecasts_not_live`) is on `client.last_forecast_error`. METAR keeps working.
+- `new_forecast_arrived` does not advance `seq`, is never replayed and is not in `latest` or `on_record`; a repeat or older run is ignored. After a reconnect the stations are subscribed again in their own frames, after the METAR resume, and the server sends the newest run.
+- A refusal that names forecast channels (`not_in_plan`, `airport_limit`, `invalid_airports`, `bad_request`) or says `unavailable` with `reason: forecasts_not_live` is on `client.last_forecast_error` (any error is also on `last_error`). The refused names are not sent again after a reconnect. METAR keeps working.
 - `forecast_history(url, token, "KLAX", model="gfs", limit=10)` lists earlier runs; `forecast_runs(url)` tells which models are live (no key needed for the state).
+- The REST helpers block (urllib): call them with `await asyncio.to_thread(...)` inside async code.
 
 ## Plans v2, print classification and Direct feeds (0.20.0)
 
