@@ -1204,6 +1204,7 @@ class MetarClient:
         self._forecast_refused: set[str] = set()
         self.forecast_dropped: list[str] = []
         self._fcst_opts_sent = False  # fcst_models / fcst_detail went out on this socket
+        self._fcst_resend = False  # a refusal named only part of a frame: send the rest again
         if state:
             self.states.append(str(state).upper())
         if bbox:
@@ -1272,6 +1273,7 @@ class MetarClient:
                     # The server applies nothing from a refused subscribe, so one refused name must not cost the
                     # others on every reconnect.
                     named = {str(item).strip().lower() for item in message["channels"]}
+                    seen = (len(self.forecast_dropped), len(self._forecast_refused))
                     if message.get("code") == "invalid_airports":
                         # No forecast for that station, and there will not be one: stop sending it.
                         self.forecasts = [name for name in self.forecasts if name not in named]
@@ -1282,6 +1284,10 @@ class MetarClient:
                         # the names and send them after the others; never touch one this socket already holds.
                         held = {FCST_PREFIX + icao.lower() for icao in self.held_forecast}
                         self._forecast_refused |= {name for name in named if name in self.forecasts and name not in held}
+                    if self._session_open and (len(self.forecast_dropped), len(self._forecast_refused)) != seen:
+                        # The refused frame applied nothing, so the names that were fine in it are not held either:
+                        # send them again now. It stops by itself: each round must park or drop a name not seen before.
+                        self._fcst_resend = True
             elif message.get("code") in {"not_in_plan", "unavailable"} and str(message.get("message") or "").startswith(
                 "Direct feeds (experimental)"
             ):
@@ -1695,16 +1701,24 @@ class MetarClient:
         if "fcst_detail" in body:
             self.fcst_detail = body["fcst_detail"]
         ws = self._ws
-        if ws is not None and body.get("channels") and not self._fcst_opts_sent:
-            # The options this client was built with (or set earlier) apply to a socket that has not heard them yet.
-            if "fcst_models" not in body and self.fcst_models:
-                body["fcst_models"] = list(self.fcst_models)
-            if "fcst_detail" not in body and self.fcst_detail:
-                body["fcst_detail"] = self.fcst_detail
-        if ws is not None and len(body) > 1:
+        if ws is not None:
+            stored: dict[str, Any] = {}
+            if self.fcst_models:
+                stored["fcst_models"] = list(self.fcst_models)
+            if self.fcst_detail:
+                stored["fcst_detail"] = self.fcst_detail
             if "fcst_models" in body or "fcst_detail" in body:
+                for key, value in stored.items():  # an options frame carries both stored keys
+                    body.setdefault(key, value)
+            elif body.get("channels") and not self._fcst_opts_sent and stored:
+                # The options this client was built with (or set earlier) go to a socket that has not heard them,
+                # in a frame of their own before the stations (as on a reconnect): a refused station cannot cost them.
                 self._fcst_opts_sent = True
-            await ws.send(json.dumps(body))
+                await ws.send(json.dumps({"action": "subscribe", **stored}))
+            if len(body) > 1:
+                if "fcst_models" in body or "fcst_detail" in body:
+                    self._fcst_opts_sent = True
+                await ws.send(json.dumps(body))
 
     async def unsubscribe_forecasts(self, targets: list[str]) -> None:
         """Drop forecast stations (and their held runs); METAR channels are untouched."""
@@ -1855,6 +1869,12 @@ class MetarClient:
             self._grant_resume_pending = False
             for body in self.reconnect_subscribe_bodies():
                 await ws.send(json.dumps(body))
+        if self._fcst_resend and ws is not None and self._session_open:
+            self._fcst_resend = False
+            held = {FCST_PREFIX + icao.lower() for icao in self.held_forecast}
+            rest = [name for name in self.forecasts if name not in self._forecast_refused and name not in held]
+            for start in range(0, len(rest), FORECAST_CHUNK):
+                await ws.send(json.dumps(self.forecast_body(rest[start:start + FORECAST_CHUNK])))
         if self._forecast_pending and ws is not None:
             # Forecasts come last (the METAR resume and its replay are not queued behind forecast snapshots), once per
             # socket, after the first subscription_updated: the options in a frame of their own, then the stations in
@@ -1913,6 +1933,7 @@ class MetarClient:
                 self._session_open = False
                 self._forecast_pending = False
                 self._fcst_opts_sent = False
+                self._fcst_resend = False
                 self._grant_resume_pending = False
                 self._datis_types_pending = False
                 async for text in ws:

@@ -360,7 +360,7 @@ def test_a_plan_or_allowance_refusal_keeps_the_names_and_sends_them_last():
     assert c.last_forecast_error == soft and c.forecasts == ["mobs.fcst.klax", "mobs.fcst.polymarket", "mobs.fcst.ksea"]
 
 
-def test_options_set_at_construction_go_with_the_first_station_frame_of_a_socket():
+def test_options_set_at_construction_go_in_their_own_frame_before_the_first_stations_of_a_socket():
     async def go():
         c = client(fcst_models=["gfs"], fcst_detail="hourly")
         c._ws = Ws()
@@ -371,9 +371,66 @@ def test_options_set_at_construction_go_with_the_first_station_frame_of_a_socket
         return c._ws.sent
 
     sent = run(go())
-    assert sent[0] == {"action": "subscribe", "channels": ["mobs.fcst.klax"], "fcst_models": ["gfs"], "fcst_detail": "hourly"}
-    assert sent[1] == {"action": "subscribe", "channels": ["mobs.fcst.ksea"]}
-    assert sent[2]["fcst_models"] == ["icon"] and sent[2]["fcst_detail"] == "hourly"
+    assert sent[0] == {"action": "subscribe", "fcst_models": ["gfs"], "fcst_detail": "hourly"}
+    assert sent[1] == {"action": "subscribe", "channels": ["mobs.fcst.klax"]}
+    assert sent[2] == {"action": "subscribe", "channels": ["mobs.fcst.ksea"]}
+    # an explicit options call is one frame, and carries both stored keys
+    assert sent[3] == {"action": "subscribe", "channels": ["mobs.fcst.kden"], "fcst_models": ["icon"], "fcst_detail": "hourly"}
+    assert len(sent) == 4
+
+
+def test_a_refused_first_station_cannot_cost_the_options_and_an_options_only_call_carries_both_keys():
+    async def go():
+        c = client(fcst_models=["gfs"], fcst_detail="hourly")
+        c._ws = Ws()
+        await c.subscribe_forecasts(["KBAD"])  # refused later by the server; the options already went in their own frame
+        await c.subscribe_forecasts(["KLAX"])
+        d = client(fcst_detail="hourly")
+        d._ws = Ws()
+        await d.subscribe_forecasts(models=["gfs"])
+        return c._ws.sent, d._ws.sent
+
+    sent, only = run(go())
+    assert sent[0] == {"action": "subscribe", "fcst_models": ["gfs"], "fcst_detail": "hourly"}
+    assert sent[2] == {"action": "subscribe", "channels": ["mobs.fcst.klax"]}
+    assert only == [{"action": "subscribe", "fcst_models": ["gfs"], "fcst_detail": "hourly"}]
+
+
+def test_the_names_that_were_fine_in_a_partly_refused_frame_are_sent_again_at_once():
+    async def go():
+        c = client(forecasts=["KLAX", "KBAD", "KSEA"])
+        c._ws = Ws()
+        c.handle_frame({"type": "subscription_updated", "icaos": ["KNYC"], "fcst_icaos": []})
+        await c._flush_grant_resume()
+        c._ws.sent.clear()
+        refusal = {"type": "error", "code": "invalid_airports", "message": "m", "icaos": ["KBAD"], "channels": ["mobs.fcst.kbad"]}
+        c.handle_frame(refusal)
+        await c._flush_grant_resume()
+        first = list(c._ws.sent)
+        c.handle_frame(refusal)  # the same refusal again names nothing new: no second resend (no loop)
+        await c._flush_grant_resume()
+        return c, first
+
+    c, first = run(go())
+    assert first == [{"action": "subscribe", "channels": ["mobs.fcst.klax", "mobs.fcst.ksea"]}]
+    assert len(c._ws.sent) == 1 and c.forecast_dropped == ["mobs.fcst.kbad"]
+
+
+def test_a_plan_refusal_parks_the_names_and_resends_only_the_rest():
+    async def go():
+        c = client(forecasts=["KLAX", "KDEN", "KSEA"])
+        c._ws = Ws()
+        c.handle_frame({"type": "subscription_updated", "icaos": ["KNYC"], "fcst_icaos": []})
+        await c._flush_grant_resume()
+        c._ws.sent.clear()
+        c.handle_frame({"type": "error", "code": "not_in_plan", "message": "m", "channels": ["mobs.fcst.kden"],
+                        "platforms": ["kalshi"], "plan": "sandbox"})
+        await c._flush_grant_resume()
+        return c
+
+    c = run(go())
+    assert c._ws.sent == [{"action": "subscribe", "channels": ["mobs.fcst.klax", "mobs.fcst.ksea"]}]
+    assert c.forecasts == ["mobs.fcst.klax", "mobs.fcst.kden", "mobs.fcst.ksea"]  # kept, and sent last on a reconnect
 
 
 def test_forecast_names_are_checked_before_the_metar_frame_goes_out():
@@ -440,8 +497,6 @@ def test_a_frame_whose_data_is_one_object_is_still_read():
     c = client(on_forecast=got.append)
     c.handle_frame({"type": "new_forecast_arrived", "data": fc()})
     assert len(got) == 1 and got[0]["station"] == "KLAX"
-
-
 
 
 def test_merge_edge_cases_the_review_found():
