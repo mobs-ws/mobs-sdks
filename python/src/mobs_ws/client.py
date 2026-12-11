@@ -845,9 +845,8 @@ def latest_url(base: str, airports: list[str], path: str = "/v1/metar/latest", *
 
 def fetch_latest(url: str, token: str, airports: list[str], *, fields: str | None = None) -> list[dict]:
     target = latest_url(url, airports, fields=fields)
-    request = urllib.request.Request(target)
-    if token:  # not forwarded to another host by a redirect
-        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    request = urllib.request.Request(target, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             body = json.loads(response.read().decode())
@@ -889,10 +888,17 @@ def platforms_url(base: str, name: str | None = None) -> str:
     return urllib.parse.urlunsplit((scheme, netloc, path, "", ""))
 
 
-def _get_json(target: str, token: str | None) -> tuple[int, dict]:
-    request = urllib.request.Request(target)
-    if token:  # not forwarded to another host by a redirect
-        request.add_unredirected_header("Authorization", f"Bearer {token}")
+def _get_json(target: str, token: str | None, *, unredirected: bool = False) -> tuple[int, dict]:
+    """GET and decode. The forecast helpers pass `unredirected=True`: the key then goes in a header urllib does not
+    copy to a redirect target (so a redirect never carries it anywhere, including back to the same host). The older
+    helpers keep their 0.20 behaviour."""
+    if unredirected:
+        request = urllib.request.Request(target)
+        if token:
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
+    else:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        request = urllib.request.Request(target, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             return response.status, json.loads(response.read().decode())
@@ -960,7 +966,7 @@ def forecast(url: str, token: str, airports: list[str] | None = None, *, platfor
     `"daily"` (default) or `"hourly"`. Raises `MobsHTTPError` on any non-200 answer (`code` is the server's
     `error`: `not_in_plan`, `invalid_airports`, `airport_limit`, `bad_request`, `response_too_large`,
     `rate_limited`, `unavailable` with no run loaded)."""
-    status, body = _get_json(forecast_url(url, airports, platform=platform, models=models, detail=detail), token)
+    status, body = _get_json(forecast_url(url, airports, platform=platform, models=models, detail=detail), token, unredirected=True)
     if status != 200:
         raise MobsHTTPError(status, body)
     return [ForecastRecord.from_dict(row) for row in body.get("data") or [] if isinstance(row, dict)]
@@ -980,7 +986,7 @@ def forecast_history(url: str, token: str, icao: str, *, model: str | None = Non
         params["limit"] = str(limit)
     code = forecast_channel(icao)[len(FCST_PREFIX):].upper()
     target = urllib.parse.urlunsplit((scheme, netloc, f"/v1/forecast/{code}/runs", urllib.parse.urlencode(params), ""))
-    status, body = _get_json(target, token)
+    status, body = _get_json(target, token, unredirected=True)
     if status != 200:
         raise MobsHTTPError(status, body)
     return body
@@ -991,7 +997,7 @@ def forecast_runs(url: str, token: str | None = None) -> dict:
     (`"ok"` or `"late"`); a key with full timing also gets `run_time`, `receipt_time`, `run_age_s`, `stations` and
     `next_run_due`. Not rate limited. Raises `MobsHTTPError` on any non-200 answer."""
     scheme, netloc = _http_base(url)
-    status, body = _get_json(urllib.parse.urlunsplit((scheme, netloc, "/v1/forecast/runs", "", "")), token)
+    status, body = _get_json(urllib.parse.urlunsplit((scheme, netloc, "/v1/forecast/runs", "", "")), token, unredirected=True)
     if status != 200:
         raise MobsHTTPError(status, body)
     return body
@@ -1181,7 +1187,7 @@ class MetarClient:
         # 0.21.0: forecasts. Never on the handshake: they are sent as their own subscribe frame after the first
         # subscription_updated of each socket (so a server without forecasts, or one rolled back, never costs a
         # METAR subscription), and restored the same way on reconnect.
-        self.forecasts: list[str] = [forecast_channel(item) for item in (forecasts or [])]
+        self.forecasts: list[str] = _targets(forecasts)
         self.fcst_models: list[str] | None = _check_models(fcst_models)
         self.fcst_detail: str | None = _check_detail(fcst_detail)
         self.on_forecast = on_forecast
@@ -1193,6 +1199,11 @@ class MetarClient:
         self.held_fcst_detail: str | None = None
         self.last_forecast_error: dict | None = None  # the last refusal of a forecast subscribe (also last_error)
         self._forecast_pending = False
+        # Names a plan or allowance refusal (not_in_plan, airport_limit) held back: kept, and sent last after a
+        # reconnect. Names the server said have no forecast (invalid_airports) are dropped and listed here.
+        self._forecast_refused: set[str] = set()
+        self.forecast_dropped: list[str] = []
+        self._fcst_opts_sent = False  # fcst_models / fcst_detail went out on this socket
         if state:
             self.states.append(str(state).upper())
         if bbox:
@@ -1239,8 +1250,6 @@ class MetarClient:
             self.held_forecast = [str(item).upper() for item in message.get("fcst_icaos") or []]
             self.held_fcst_models = [str(item) for item in message.get("fcst_models") or []]
             self.held_fcst_detail = message.get("fcst_detail") if isinstance(message.get("fcst_detail"), str) else None
-            if self.held_forecast:
-                self.last_forecast_error = None
             if not self._session_open and self.forecasts:
                 self._forecast_pending = True
             self.plan_state = message["plan_state"] if isinstance(message.get("plan_state"), dict) else None
@@ -1260,10 +1269,19 @@ class MetarClient:
                 # else was affected; a data-product refusal below must not read it.
                 self.last_forecast_error = message
                 if message.get("code") in FORECAST_REFUSALS and isinstance(message.get("channels"), list):
-                    # The server applies nothing from a refused subscribe: do not send those names again on every
-                    # reconnect (one refused name must not cost the others).
-                    refused = {str(item).lower() for item in message["channels"]}
-                    self.forecasts = [name for name in self.forecasts if name not in refused]
+                    # The server applies nothing from a refused subscribe, so one refused name must not cost the
+                    # others on every reconnect.
+                    named = {str(item).strip().lower() for item in message["channels"]}
+                    if message.get("code") == "invalid_airports":
+                        # No forecast for that station, and there will not be one: stop sending it.
+                        self.forecasts = [name for name in self.forecasts if name not in named]
+                        self.forecast_dropped += [name for name in sorted(named) if name not in self.forecast_dropped]
+                        self._forecast_refused -= named
+                    else:
+                        # not_in_plan and airport_limit can pass later (plan restored, another socket closed): keep
+                        # the names and send them after the others; never touch one this socket already holds.
+                        held = {FCST_PREFIX + icao.lower() for icao in self.held_forecast}
+                        self._forecast_refused |= {name for name in named if name in self.forecasts and name not in held}
             elif message.get("code") in {"not_in_plan", "unavailable"} and str(message.get("message") or "").startswith(
                 "Direct feeds (experimental)"
             ):
@@ -1281,6 +1299,7 @@ class MetarClient:
             # Never advances seq: forecast frames carry the current seq but are not in the replay buffer. Cached
             # and snapshot copies are deduped like live ones (the server may resend the newest run).
             data = message.get("data")
+            self.last_forecast_error = None  # forecasts are flowing: the last refusal is history
             for rec in data if isinstance(data, list) else [data] if isinstance(data, dict) else []:
                 if isinstance(rec, dict) and merge_forecast(self.forecast_latest, rec) and self.on_forecast is not None:
                     self.on_forecast(self.forecast_latest[forecast_key(rec)])
@@ -1288,10 +1307,18 @@ class MetarClient:
             model, run = message.get("model"), message.get("run_time")
             if isinstance(model, str) and isinstance(run, str):
                 held = self.forecast_runs.get(model)
-                if held is None or run > str(held.get("run_time") or ""):
+                before = str(held.get("run_time") or "") if held is not None else ""
+                new_s, old_s = _run_seconds(run), _run_seconds(before)
+                if new_s is not None and old_s is not None:  # Z and +00:00 are the same instant
+                    newer, same = new_s > old_s, new_s == old_s
+                else:
+                    newer, same = run > before, run == before
+                if held is None or newer:
                     self.forecast_runs[model] = message
                     if self.on_forecast_run is not None:
                         self.on_forecast_run(message)
+                elif same:
+                    self.forecast_runs[model] = message  # the station count may have grown; no second callback
         elif kind == "new_datis_arrived":
             self._apply_datis(message.get("data") or [])
             if message.get("cached") is not True and message.get("seq") is not None:
@@ -1639,18 +1666,23 @@ class MetarClient:
         options = self.forecast_body(None, models=self.fcst_models, detail=self.fcst_detail)
         if len(options) > 1:
             bodies.append(options)
-        for start in range(0, len(self.forecasts), FORECAST_CHUNK):
-            bodies.append(self.forecast_body(self.forecasts[start:start + FORECAST_CHUNK]))
+        good = [name for name in self.forecasts if name not in self._forecast_refused]
+        parked = [name for name in self.forecasts if name in self._forecast_refused]
+        for group in (good, parked):  # parked names (refused by plan or allowance before) go last, in frames of their own
+            for start in range(0, len(group), FORECAST_CHUNK):
+                bodies.append(self.forecast_body(group[start:start + FORECAST_CHUNK]))
         return bodies
 
     async def subscribe_forecasts(self, targets: list[str] | None = None, *, models: list[str] | None = None,
                                   detail: str | None = None) -> None:
         """Subscribe forecast stations (`"KLAX"` or a platform name) in their own frame, never mixed with METAR
         channels. `models` (`fcst_models`) and `detail` (`"daily"` or `"hourly"`) apply to every forecast station on
-        this socket and are kept for reconnects, as are the stations. A refusal that names `mobs.fcst.*` channels
-        (`not_in_plan`, `airport_limit`, `invalid_airports`, `bad_request`) or the soft `unavailable` with
-        `reason: forecasts_not_live` lands on `last_forecast_error` (and `last_error`); the refused names are dropped
-        from what is sent again after a reconnect. A server without forecasts answers the frame with an error: because
+        this socket and are kept for reconnects, as are the stations; options set at construction go out with the first
+        station frame of each socket. A refusal whose `channels` are all `mobs.fcst.*` (`not_in_plan`, `airport_limit`,
+        `invalid_airports`) or the soft `unavailable` with `reason: forecasts_not_live` lands on
+        `last_forecast_error` (and `last_error`), which stays until the next forecast error or forecast data. After
+        a reconnect, an `invalid_airports` name is not sent again (it is listed in `forecast_dropped`), and a
+        `not_in_plan` or `airport_limit` name is sent again, last. A refused frame applies nothing, options included. A server without forecasts answers the frame with an error: because
         it is a frame of its own, nothing else changes."""
         body = self.forecast_body(_targets(targets), models=models, detail=detail)
         for name in body.get("channels", []):
@@ -1663,7 +1695,15 @@ class MetarClient:
         if "fcst_detail" in body:
             self.fcst_detail = body["fcst_detail"]
         ws = self._ws
+        if ws is not None and body.get("channels") and not self._fcst_opts_sent:
+            # The options this client was built with (or set earlier) apply to a socket that has not heard them yet.
+            if "fcst_models" not in body and self.fcst_models:
+                body["fcst_models"] = list(self.fcst_models)
+            if "fcst_detail" not in body and self.fcst_detail:
+                body["fcst_detail"] = self.fcst_detail
         if ws is not None and len(body) > 1:
+            if "fcst_models" in body or "fcst_detail" in body:
+                self._fcst_opts_sent = True
             await ws.send(json.dumps(body))
 
     async def unsubscribe_forecasts(self, targets: list[str]) -> None:
@@ -1719,7 +1759,7 @@ class MetarClient:
         Refusals come back as ``error`` frames on ``last_error`` (``unknown_channel``,
         ``unknown_platform``, ``not_in_plan``, ``airport_limit``)."""
         names = [str(item).strip().lower() for item in channels]
-        forecast_names = [name for name in names if name.startswith(FCST_PREFIX)]
+        forecast_names = _targets([name for name in names if name.startswith(FCST_PREFIX)])  # checked before any send
         names = [name for name in names if not name.startswith(FCST_PREFIX)]
         for name in names:
             if name not in self.channels:
@@ -1732,7 +1772,7 @@ class MetarClient:
 
     async def unsubscribe_channels(self, channels: list[str]) -> None:
         names = [str(item).strip().lower() for item in channels]
-        forecast_names = [name for name in names if name.startswith(FCST_PREFIX)]
+        forecast_names = _targets([name for name in names if name.startswith(FCST_PREFIX)])
         names = [name for name in names if not name.startswith(FCST_PREFIX)]
         self.channels = [name for name in self.channels if name not in names]
         ws = self._ws
@@ -1820,7 +1860,11 @@ class MetarClient:
             # socket, after the first subscription_updated: the options in a frame of their own, then the stations in
             # chunks, so one refused name or option cannot cost the rest.
             self._forecast_pending = False
-            for body in self.forecast_reconnect_bodies():
+            bodies = self.forecast_reconnect_bodies()
+            self._forecast_refused.clear()  # a name refused again is parked again by its refusal
+            for body in bodies:
+                if "fcst_models" in body or "fcst_detail" in body:
+                    self._fcst_opts_sent = True
                 await ws.send(json.dumps(body))
 
     def stop(self) -> None:
@@ -1868,6 +1912,7 @@ class MetarClient:
                         held["_live"] = False
                 self._session_open = False
                 self._forecast_pending = False
+                self._fcst_opts_sent = False
                 self._grant_resume_pending = False
                 self._datis_types_pending = False
                 async for text in ws:
