@@ -62,6 +62,46 @@ asyncio.run(main())
 python -m mobs_ws --airports KNYC,KLGA
 ```
 
+## Forecasts (0.21.0, server with forecasts)
+
+Model guidance for a station and day, from three global models (`gfs`, `ecmwf`, `icon`). It is not an observation, not an official forecast and not an official settlement source, and MOBS is not affiliated with any platform. Every record carries an `attribution` line: show it wherever you show the values. Needs a plan with forecasts; ask the server, not the SDK, which models are live (`forecast_runs()`).
+
+```python
+import asyncio
+from mobs_ws import MetarClient, forecast
+
+
+def show(rec):  # a callback that raises ends run_forever: keep it small
+    day = rec["days"][0] if rec["days"] else None
+    print(rec["station"], rec["model"], day["tmax_c"] if day else None, "|", rec["attribution"])
+
+
+client = MetarClient(
+    ["KNYC"],
+    token="...",
+    forecasts=["KLAX", "KSEA"],            # ICAO codes or kalshi / polymarket / polymarket-us (a platform is many stations)
+    fcst_models=["gfs", "ecmwf"],          # default: every model the server serves
+    fcst_detail="daily",                   # "hourly" adds the hourly list
+    on_forecast=show,
+    on_forecast_run=lambda m: print("run ready", m["model"], m["run_time"]),
+)
+
+# later, on a running client: its own frame, the METAR subscriptions are untouched.
+# Note: fcst_models and fcst_detail apply to every forecast station on the socket.
+await client.subscribe(forecasts=["KDEN"], fcst_models=["icon"])
+
+records = await asyncio.to_thread(forecast, "https://mobs.ws", token, ["KLAX", "KSEA"], models=["gfs"])  # REST
+```
+
+- `forecast_latest[(station, model)]` is the newest run held; use `ForecastRecord.from_dict(record)` for a typed view (`record.day("2026-12-11")`, `record.key`, `record.grid`). Temperatures are strings, as sent.
+- `new_forecast_arrived` does not advance `seq`, is never replayed and is not in `latest` or `on_record`; a repeat or older run is ignored. After a reconnect the stations are subscribed again in their own frames, after the METAR resume, and the server sends the newest run.
+- A refusal that names forecast channels (`not_in_plan`, `airport_limit`, `invalid_airports`) or says `unavailable` with `reason: forecasts_not_live` is on `client.last_forecast_error` (any error is also on `last_error`; a bad `fcst_models` / `fcst_detail` is `bad_request` and only on `last_error`). The error stays until the next forecast error or forecast data. A refused frame applies nothing, options included; the client sends the other names of that frame again by itself. After a reconnect an `invalid_airports` name is not sent again (see `client.forecast_dropped`) and a `not_in_plan` or `airport_limit` name is sent again after the others. METAR keeps working.
+- `forecast_history(url, token, "KLAX", model="gfs", limit=10)` lists earlier runs; `forecast_runs(url)` tells which models are live (no key needed for the state).
+- How far back `forecast_history` goes depends on the plan: Sandbox and Platform 7 days, Pro and plain file tokens 30 days, other grants 7 days. Each run in it has `run_time`, `receipt_time`, `revision` and `days` with the daily highs and lows only (`ForecastDay.from_dict(day)` reads them; the sampled values and `step_h` are None).
+- REST errors raise `MobsHTTPError` with `status`, `code` and `body`: 401 `unauthorized`, 403 `not_in_plan` (on plans v2 the body also names your `plan` and `platforms`), 403 `forbidden` (a key without the latest scope), 409 `platform_not_selected`, 422 `bad_request`, `invalid_airports`, `airport_limit`, `unknown_platform` or `response_too_large`, 429 `rate_limited`, and 503 `unavailable` with `reason: forecasts_not_live` (try again later: `retry_after_s`). A server with forecasts switched off answers 404 with a plain-text body, so `code` is None.
+- `fcst_models` must name models the server serves. While the server serves fewer models (before it knows a model's runs, only `gfs` can be named), a list with a model it does not serve is refused with `bad_request`, which is only on `last_error`. What happens to the stations depends on the frame. When the list went out in its own options frame (after a reconnect, or when options set earlier go out before the first stations), the refusal changes nothing else and the station frames that follow still apply, with the models the socket already had (every model the server serves when none was set). When the stations and `fcst_models` went out in one frame (`subscribe(forecasts=[...], fcst_models=[...])` or `subscribe_forecasts(targets, models=...)`), the server refuses the whole frame: nothing in it applies, nothing is resent, and those stations stay unsubscribed on this socket until the next reconnect or until you subscribe them again. Either way, `on_forecast` can fire for a model that is not in `client.fcst_models`: ignore frames whose `model` is not in your list.
+- The REST helpers block (urllib): call them with `await asyncio.to_thread(...)` inside async code.
+
 ## Plans v2, print classification and Direct feeds (0.20.0)
 
 Needs a server with Plans v2 (the Sandbox, Platform and Pro plans). Everything from 0.19.x keeps working except the behavior changes in the CHANGELOG (a 409 ends `run_forever`, `latest` never goes back to an older `obs_time`, a repeated `versions` can call `on_record` again).

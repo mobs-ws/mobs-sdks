@@ -1,0 +1,972 @@
+{
+ "_about": "Frames and bodies written by the server's own code (mobs main, v0.55.138, 0afda648) for synthetic worker output: the station coordinates and temperatures are test values, the shapes and strings are the server's. Used by test_v021_server_shapes.py. Not data.",
+ "ws": {
+  "subscription_updated_with_forecasts": {
+   "type": "subscription_updated",
+   "icaos": [
+    "KNYC"
+   ],
+   "protocol": 4,
+   "boot_id": "02d1dc78556fc58f",
+   "seq": 0,
+   "resume": null,
+   "replayed": null,
+   "fcst_icaos": [
+    "KNYC"
+   ],
+   "fcst_models": [
+    "gfs",
+    "ecmwf",
+    "icon"
+   ],
+   "fcst_detail": "hourly",
+   "channels": [
+    "mobs.fcst.knyc",
+    "mobs.metar.knyc"
+   ]
+  },
+  "snapshot_gfs_hourly": {
+   "type": "new_forecast_arrived",
+   "schema_version": 1,
+   "cached": true,
+   "snapshot": true,
+   "seq": 0,
+   "data": [
+    {
+     "station": "KNYC",
+     "model": "gfs",
+     "source": "aws",
+     "run_time": "2026-12-11T12:00:00Z",
+     "receipt_time": "2026-12-11T16:20:00Z",
+     "run_age_s": 45061,
+     "revision": 2,
+     "supersedes": "2026-12-02T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "bilinear",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": [
+      {
+       "time": "2026-12-11T12:00:00Z",
+       "temp_c": "3.1",
+       "temp_f": "37.6",
+       "dewpoint_c": "-2.0",
+       "dewpoint_f": "28.4"
+      }
+     ],
+     "attribution": "NOAA NCEP Global Forecast System (GFS) 0.25\u00b0, U.S. government public-domain data, via the NOAA Open Data Dissemination program (AWS) or NOAA NOMADS. Daily high and low derived by MOBS: interpolated to the station, not an official forecast."
+    }
+   ],
+   "channel": "mobs.fcst.knyc"
+  },
+  "live_gfs_hourly": {
+   "type": "new_forecast_arrived",
+   "schema_version": 1,
+   "cached": false,
+   "snapshot": false,
+   "seq": 0,
+   "data": [
+    {
+     "station": "KNYC",
+     "model": "gfs",
+     "source": "aws",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:20:00Z",
+     "run_age_s": 23463,
+     "revision": 3,
+     "supersedes": "2026-12-11T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "bilinear",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": [
+      {
+       "time": "2026-12-11T18:00:00Z",
+       "temp_c": "3.1",
+       "temp_f": "37.6",
+       "dewpoint_c": "-2.0",
+       "dewpoint_f": "28.4"
+      }
+     ],
+     "attribution": "NOAA NCEP Global Forecast System (GFS) 0.25\u00b0, U.S. government public-domain data, via the NOAA Open Data Dissemination program (AWS) or NOAA NOMADS. Daily high and low derived by MOBS: interpolated to the station, not an official forecast."
+    }
+   ],
+   "channel": "mobs.fcst.knyc"
+  },
+  "run_ready_gfs": {
+   "type": "forecast_run_ready",
+   "schema_version": 1,
+   "model": "gfs",
+   "run_time": "2026-12-11T18:00:00Z",
+   "stations": 2,
+   "seq": 0
+  },
+  "snapshot_ecmwf_hourly": {
+   "type": "new_forecast_arrived",
+   "schema_version": 1,
+   "cached": true,
+   "snapshot": true,
+   "seq": 0,
+   "data": [
+    {
+     "station": "KNYC",
+     "model": "ecmwf",
+     "source": "ecmwf",
+     "run_time": "2026-12-11T12:00:00Z",
+     "receipt_time": "2026-12-11T16:20:00Z",
+     "run_age_s": 45061,
+     "revision": 2,
+     "supersedes": "2026-12-02T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "bilinear",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": [
+      {
+       "time": "2026-12-11T12:00:00Z",
+       "temp_c": "3.1",
+       "temp_f": "37.6",
+       "dewpoint_c": "-2.0",
+       "dewpoint_f": "28.4"
+      }
+     ],
+     "attribution": "ECMWF IFS 0.25\u00b0 open data. \u00a9 European Centre for Medium-Range Weather Forecasts (ECMWF), accessed via data.ecmwf.int or its Amazon Web Services mirror. Licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Modified by MOBS: interpolated to the station and summarized into daily highs and lows; not an ECMWF product and not an official forecast. ECMWF accepts no liability for this use."
+    }
+   ],
+   "channel": "mobs.fcst.knyc"
+  },
+  "live_ecmwf_hourly": {
+   "type": "new_forecast_arrived",
+   "schema_version": 1,
+   "cached": false,
+   "snapshot": false,
+   "seq": 0,
+   "data": [
+    {
+     "station": "KNYC",
+     "model": "ecmwf",
+     "source": "ecmwf",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:20:00Z",
+     "run_age_s": 23463,
+     "revision": 3,
+     "supersedes": "2026-12-11T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "bilinear",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": [
+      {
+       "time": "2026-12-11T18:00:00Z",
+       "temp_c": "3.1",
+       "temp_f": "37.6",
+       "dewpoint_c": "-2.0",
+       "dewpoint_f": "28.4"
+      }
+     ],
+     "attribution": "ECMWF IFS 0.25\u00b0 open data. \u00a9 European Centre for Medium-Range Weather Forecasts (ECMWF), accessed via data.ecmwf.int or its Amazon Web Services mirror. Licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Modified by MOBS: interpolated to the station and summarized into daily highs and lows; not an ECMWF product and not an official forecast. ECMWF accepts no liability for this use."
+    }
+   ],
+   "channel": "mobs.fcst.knyc"
+  },
+  "run_ready_ecmwf": {
+   "type": "forecast_run_ready",
+   "schema_version": 1,
+   "model": "ecmwf",
+   "run_time": "2026-12-11T18:00:00Z",
+   "stations": 2,
+   "seq": 0
+  },
+  "snapshot_icon_hourly": {
+   "type": "new_forecast_arrived",
+   "schema_version": 1,
+   "cached": true,
+   "snapshot": true,
+   "seq": 0,
+   "data": [
+    {
+     "station": "KNYC",
+     "model": "icon",
+     "source": "dwd",
+     "run_time": "2026-12-11T12:00:00Z",
+     "receipt_time": "2026-12-11T16:20:00Z",
+     "run_age_s": 45061,
+     "revision": 2,
+     "supersedes": "2026-12-02T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "idw3",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": [
+      {
+       "time": "2026-12-11T12:00:00Z",
+       "temp_c": "3.1",
+       "temp_f": "37.6",
+       "dewpoint_c": "-2.0",
+       "dewpoint_f": "28.4"
+      }
+     ],
+     "attribution": "Source: Deutscher Wetterdienst. ICON global model, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Based on data from Deutscher Wetterdienst, modified by MOBS: interpolated to the station and summarized into daily highs and lows; not an official forecast."
+    }
+   ],
+   "channel": "mobs.fcst.knyc"
+  },
+  "live_icon_hourly": {
+   "type": "new_forecast_arrived",
+   "schema_version": 1,
+   "cached": false,
+   "snapshot": false,
+   "seq": 0,
+   "data": [
+    {
+     "station": "KNYC",
+     "model": "icon",
+     "source": "dwd",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:20:00Z",
+     "run_age_s": 23463,
+     "revision": 3,
+     "supersedes": "2026-12-11T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "idw3",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": [
+      {
+       "time": "2026-12-11T18:00:00Z",
+       "temp_c": "3.1",
+       "temp_f": "37.6",
+       "dewpoint_c": "-2.0",
+       "dewpoint_f": "28.4"
+      }
+     ],
+     "attribution": "Source: Deutscher Wetterdienst. ICON global model, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Based on data from Deutscher Wetterdienst, modified by MOBS: interpolated to the station and summarized into daily highs and lows; not an official forecast."
+    }
+   ],
+   "channel": "mobs.fcst.knyc"
+  },
+  "run_ready_icon": {
+   "type": "forecast_run_ready",
+   "schema_version": 1,
+   "model": "icon",
+   "run_time": "2026-12-11T18:00:00Z",
+   "stations": 2,
+   "seq": 0
+  },
+  "error_not_in_plan_station": {
+   "type": "error",
+   "code": "not_in_plan",
+   "message": "CYYZ is not on your platform. Your plan covers Kalshi.",
+   "channels": [
+    "mobs.fcst.cyyz"
+   ],
+   "platforms": [
+    "kalshi"
+   ],
+   "plan": "platform"
+  },
+  "error_bad_request_model": {
+   "type": "error",
+   "code": "bad_request",
+   "message": "unknown forecast model in fcst_models; this build serves gfs, ecmwf, icon"
+  },
+  "error_invalid_airports": {
+   "type": "error",
+   "code": "invalid_airports",
+   "message": "no forecast for these stations",
+   "icaos": [
+    "ZZZZ"
+   ],
+   "channels": [
+    "mobs.fcst.zzzz"
+   ]
+  },
+  "error_airport_limit": {
+   "type": "error",
+   "code": "airport_limit",
+   "message": "at most 1 forecast stations per account",
+   "icaos": [
+    "KNYC"
+   ],
+   "channels": [
+    "mobs.fcst.cyyz",
+    "mobs.fcst.knyc"
+   ]
+  },
+  "error_not_live": {
+   "type": "error",
+   "code": "unavailable",
+   "message": "Forecasts aren't live right now. The subscription is kept; frames follow the next run.",
+   "reason": "forecasts_not_live",
+   "channels": [
+    "mobs.fcst.knyc"
+   ]
+  }
+ },
+ "rest": {
+  "latest_daily": {
+   "schema_version": 1,
+   "data": [
+    {
+     "station": "KNYC",
+     "model": "gfs",
+     "source": "aws",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:20:00Z",
+     "run_age_s": 23469,
+     "revision": 3,
+     "supersedes": "2026-12-11T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "bilinear",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": null,
+     "attribution": "NOAA NCEP Global Forecast System (GFS) 0.25\u00b0, U.S. government public-domain data, via the NOAA Open Data Dissemination program (AWS) or NOAA NOMADS. Daily high and low derived by MOBS: interpolated to the station, not an official forecast."
+    },
+    {
+     "station": "KNYC",
+     "model": "ecmwf",
+     "source": "ecmwf",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:20:00Z",
+     "run_age_s": 23469,
+     "revision": 3,
+     "supersedes": "2026-12-11T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "bilinear",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": null,
+     "attribution": "ECMWF IFS 0.25\u00b0 open data. \u00a9 European Centre for Medium-Range Weather Forecasts (ECMWF), accessed via data.ecmwf.int or its Amazon Web Services mirror. Licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Modified by MOBS: interpolated to the station and summarized into daily highs and lows; not an ECMWF product and not an official forecast. ECMWF accepts no liability for this use."
+    },
+    {
+     "station": "KNYC",
+     "model": "icon",
+     "source": "dwd",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:20:00Z",
+     "run_age_s": 23469,
+     "revision": 3,
+     "supersedes": "2026-12-11T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "idw3",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": null,
+     "attribution": "Source: Deutscher Wetterdienst. ICON global model, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Based on data from Deutscher Wetterdienst, modified by MOBS: interpolated to the station and summarized into daily highs and lows; not an official forecast."
+    }
+   ]
+  },
+  "latest_hourly_one_model": {
+   "schema_version": 1,
+   "data": [
+    {
+     "station": "KNYC",
+     "model": "icon",
+     "source": "dwd",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:20:00Z",
+     "run_age_s": 23469,
+     "revision": 3,
+     "supersedes": "2026-12-11T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "idw3",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": [
+      {
+       "time": "2026-12-11T18:00:00Z",
+       "temp_c": "3.1",
+       "temp_f": "37.6",
+       "dewpoint_c": "-2.0",
+       "dewpoint_f": "28.4"
+      }
+     ],
+     "attribution": "Source: Deutscher Wetterdienst. ICON global model, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Based on data from Deutscher Wetterdienst, modified by MOBS: interpolated to the station and summarized into daily highs and lows; not an official forecast."
+    }
+   ]
+  },
+  "latest_platform_kalshi": {
+   "schema_version": 1,
+   "data": [
+    {
+     "station": "KNYC",
+     "model": "gfs",
+     "source": "aws",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:20:00Z",
+     "run_age_s": 23469,
+     "revision": 3,
+     "supersedes": "2026-12-11T12:00:00Z",
+     "change": "new_run",
+     "horizon_h": 168,
+     "grid": {
+      "lat": "40.7500",
+      "lon": "-74.0000",
+      "km": "2.6",
+      "interp": "bilinear",
+      "station_elev_m": 10,
+      "model_elev_m": null
+     },
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmax_sampled_c": "4.1",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "tmin_sampled_c": "-1.0",
+       "step_h": 1,
+       "samples": 12,
+       "day_complete": true
+      }
+     ],
+     "hourly": null,
+     "attribution": "NOAA NCEP Global Forecast System (GFS) 0.25\u00b0, U.S. government public-domain data, via the NOAA Open Data Dissemination program (AWS) or NOAA NOMADS. Daily high and low derived by MOBS: interpolated to the station, not an official forecast."
+    }
+   ]
+  },
+  "history_ecmwf": {
+   "schema_version": 1,
+   "station": "KNYC",
+   "model": "ecmwf",
+   "runs": [
+    {
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:20:00Z",
+     "revision": 3,
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "day_complete": true
+      }
+     ]
+    },
+    {
+     "run_time": "2026-12-11T12:00:00Z",
+     "receipt_time": "2026-12-11T16:20:00Z",
+     "revision": 2,
+     "days": [
+      {
+       "date": "2026-12-05",
+       "basis": "local",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmin_c": "-1.2",
+       "tmin_f": "29.8",
+       "day_complete": true
+      },
+      {
+       "date": "2026-12-05",
+       "basis": "lst",
+       "tmax_c": "4.6",
+       "tmax_f": "40.3",
+       "tmin_c": "-1.4",
+       "tmin_f": "29.8",
+       "day_complete": true
+      }
+     ]
+    }
+   ]
+  },
+  "runs_keyless": {
+   "schema_version": 1,
+   "models": {
+    "gfs": {
+     "state": "ok"
+    },
+    "ecmwf": {
+     "state": "ok"
+    },
+    "icon": {
+     "state": "ok"
+    }
+   }
+  },
+  "runs_full": {
+   "schema_version": 1,
+   "models": {
+    "gfs": {
+     "state": "ok",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:00:00Z",
+     "run_age_s": 23469,
+     "stations": 2,
+     "next_run_due": "2026-12-12T04:10:00Z"
+    },
+    "ecmwf": {
+     "state": "ok",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:00:00Z",
+     "run_age_s": 23469,
+     "stations": 2,
+     "next_run_due": "2026-12-12T07:40:00Z"
+    },
+    "icon": {
+     "state": "ok",
+     "run_time": "2026-12-11T18:00:00Z",
+     "receipt_time": "2026-12-11T22:00:00Z",
+     "run_age_s": 23469,
+     "stations": 2,
+     "next_run_due": "2026-12-12T03:25:00Z"
+    }
+   }
+  },
+  "history_depth_runs": {
+   "platform_7_days": 2,
+   "file_token_30_days": 3,
+   "other_grant_7_days": 2
+  }
+ },
+ "rest_errors": {
+  "bad_model": {
+   "status": 422,
+   "body": {
+    "error": "bad_request",
+    "message": "unknown forecast model in models; this build serves gfs, ecmwf, icon"
+   }
+  },
+  "invalid_airports": {
+   "status": 422,
+   "body": {
+    "error": "invalid_airports",
+    "message": "no forecast for these stations",
+    "icaos": [
+     "ZZZZ"
+    ]
+   }
+  },
+  "unknown_platform": {
+   "status": 422,
+   "body": {
+    "error": "unknown_platform",
+    "message": "unknown platform; this build has kalshi, polymarket, and polymarket-us"
+   }
+  },
+  "not_in_plan_platform": {
+   "status": 403,
+   "body": {
+    "error": "not_in_plan",
+    "message": "mobs.fcst.polymarket is not in your plan. Your plan covers Kalshi.",
+    "platforms": [
+     "kalshi"
+    ],
+    "plan": "platform"
+   }
+  },
+  "not_in_plan_station": {
+   "status": 403,
+   "body": {
+    "error": "not_in_plan",
+    "message": "CYYZ is not on your platform. Your plan covers Kalshi.",
+    "icao": "CYYZ",
+    "platforms": [
+     "kalshi"
+    ],
+    "plan": "platform"
+   }
+  },
+  "airport_limit": {
+   "status": 422,
+   "body": {
+    "error": "airport_limit",
+    "message": "at most 1 forecast stations per account",
+    "icaos": [
+     "CYYZ"
+    ]
+   }
+  },
+  "bad_query": {
+   "status": 422,
+   "body": {
+    "error": "bad_request",
+    "message": "unknown query parameter: bogus"
+   }
+  },
+  "unauthorized": {
+   "status": 401,
+   "body": {
+    "error": "unauthorized",
+    "message": "a valid API key is required"
+   }
+  },
+  "not_live": {
+   "status": 503,
+   "body": {
+    "error": "unavailable",
+    "message": "Forecasts aren't live right now.",
+    "retry_after_s": 300,
+    "reason": "forecasts_not_live"
+   }
+  }
+ }
+}
