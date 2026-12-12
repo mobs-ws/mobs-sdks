@@ -216,7 +216,7 @@ def test_history_depth_per_grant_is_the_servers_and_the_docs_say_so():
     depth = REST["history_depth_runs"]  # a run 9 days old and two recent ones: a 7 day grant cannot see the first
     assert depth == {"platform_7_days": 2, "file_token_30_days": 3, "other_grant_7_days": 2}
     text = (HERE.parent / "README.md").read_text(encoding="utf-8")
-    phrase = "Sandbox the last 2 runs, Platform 7 days, Pro and plain file tokens 30 days, other grants 7 days"
+    phrase = "Sandbox and Platform 7 days, Pro and plain file tokens 30 days, other grants 7 days"
     for where in (text, (HERE.parent.parent / "CHANGELOG.md").read_text(encoding="utf-8"), forecast_history.__doc__.replace("\n", " ")):
         assert phrase in " ".join(where.split())
 
