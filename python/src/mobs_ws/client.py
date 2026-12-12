@@ -725,14 +725,17 @@ def merge_forecast(latest: dict[tuple[str, str], dict], record: dict) -> bool:
     return True
 
 
+FCST_PLATFORMS = ("kalshi", "polymarket", "polymarket-us")
+
+
 def forecast_channel(target: str) -> str:
     """`mobs.fcst.{icao|platform}`, lower case: forecast_channel("KLAX") == "mobs.fcst.klax"; platforms are
     `kalshi`, `polymarket` and `polymarket-us`. A full channel name is returned as it is (lower case)."""
     name = str(target).strip().lower()
     if name.startswith(FCST_PREFIX):
         name = name[len(FCST_PREFIX):]
-    if not name or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,15}", name):
-        raise ValueError("target must be an ICAO code or a platform name")
+    if not (re.fullmatch(r"[a-z0-9]{4}", name) or name in FCST_PLATFORMS):
+        raise ValueError("target must be a four-character ICAO code or a platform name (kalshi, polymarket, polymarket-us)")
     return FCST_PREFIX + name
 
 
@@ -975,7 +978,7 @@ def forecast(url: str, token: str, airports: list[str] | None = None, *, platfor
 def forecast_history(url: str, token: str, icao: str, *, model: str | None = None, limit: int | None = None) -> dict:
     """GET /v1/forecast/{icao}/runs: the whole body, `{"station", "model", "runs": [...]}`, newest first; each run
     has `run_time`, `receipt_time`, `revision` and `days` (daily highs and lows only). `limit` is 1 to 120;
-    how far back it goes depends on the plan: Sandbox the last 2 runs, Platform 7 days, Pro 30 days, other keys 7 days (`limit` only
+    how far back it goes depends on the plan: Sandbox the last 2 runs, Platform 7 days, Pro and plain file tokens 30 days, other grants 7 days (`limit` only
     trims what the plan allows). Raises `MobsHTTPError` on any non-200 answer."""
     scheme, netloc = _http_base(url)
     params: dict[str, str] = {}
@@ -985,7 +988,9 @@ def forecast_history(url: str, token: str, icao: str, *, model: str | None = Non
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 120:
             raise ValueError("limit must be 1 to 120")
         params["limit"] = str(limit)
-    code = forecast_channel(icao)[len(FCST_PREFIX):].upper()
+    code = str(icao).strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{4}", code):
+        raise ValueError("icao must be a four-character ICAO code (history is per station)")
     target = urllib.parse.urlunsplit((scheme, netloc, f"/v1/forecast/{code}/runs", urllib.parse.urlencode(params), ""))
     status, body = _get_json(target, token, unredirected=True)
     if status != 200:

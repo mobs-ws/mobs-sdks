@@ -2,7 +2,7 @@
 
 tests/fixtures/forecast_server.json holds frames and REST bodies captured from the server's own code (mobs main,
 v0.55.138) for synthetic worker output, for all three models, a plans v2 Platform key, a plain file token and a
-grant with a shorter history. If the server adds, renames or drops a field, or changes an error, these tests say so.
+grant with a shorter history. They pin the SDK to that snapshot of the server (it is not regenerated, and a later server change is only seen when the fixture is recaptured from a newer main).
 No network: REST goes to a local server that answers with the captured bodies.
 """
 from __future__ import annotations
@@ -216,9 +216,9 @@ def test_history_depth_per_grant_is_the_servers_and_the_docs_say_so():
     depth = REST["history_depth_runs"]  # a run 9 days old and two recent ones: a 7 day grant cannot see the first
     assert depth == {"platform_7_days": 2, "file_token_30_days": 3, "other_grant_7_days": 2}
     text = (HERE.parent / "README.md").read_text(encoding="utf-8")
-    for part in ("2 runs", "7 days", "30 days"):
-        assert part in text
-    assert "30 days" in forecast_history.__doc__ and "7 days" in forecast_history.__doc__
+    phrase = "Sandbox the last 2 runs, Platform 7 days, Pro and plain file tokens 30 days, other grants 7 days"
+    for where in (text, (HERE.parent.parent / "CHANGELOG.md").read_text(encoding="utf-8"), forecast_history.__doc__.replace("\n", " ")):
+        assert phrase in " ".join(where.split())
 
 
 def test_runs_keyless_and_full(server):
@@ -249,6 +249,6 @@ def test_every_captured_rest_error_is_a_mobs_http_error_with_status_and_code(ser
 
 
 def test_fixture_and_docs_carry_no_banned_words():
-    text = json.dumps(DOC)
+    text = json.dumps(DOC) + (HERE.parent / "README.md").read_text(encoding="utf-8") + (HERE.parent.parent / "CHANGELOG.md").read_text(encoding="utf-8")
     for word in ("de" + "layed", "metar" + ".ws", "coming " + "soon"):
         assert word not in text.lower()
