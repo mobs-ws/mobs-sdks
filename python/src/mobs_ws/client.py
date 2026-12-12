@@ -975,7 +975,8 @@ def forecast(url: str, token: str, airports: list[str] | None = None, *, platfor
 def forecast_history(url: str, token: str, icao: str, *, model: str | None = None, limit: int | None = None) -> dict:
     """GET /v1/forecast/{icao}/runs: the whole body, `{"station", "model", "runs": [...]}`, newest first; each run
     has `run_time`, `receipt_time`, `revision` and `days` (daily highs and lows only). `limit` is 1 to 120;
-    how far back the server goes depends on the plan. Raises `MobsHTTPError` on any non-200 answer."""
+    how far back it goes depends on the plan: Sandbox the last 2 runs, Platform 7 days, Pro 30 days, other keys 7 days (`limit` only
+    trims what the plan allows). Raises `MobsHTTPError` on any non-200 answer."""
     scheme, netloc = _http_base(url)
     params: dict[str, str] = {}
     if model is not None:
