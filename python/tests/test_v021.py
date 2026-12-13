@@ -170,8 +170,13 @@ def test_rest_helpers(monkeypatch):
     for bad in (0, 121, True, "5"):
         with pytest.raises(ValueError):
             forecast_history("https://mobs.ws", "tok", "KLAX", limit=bad)
-    for status, code in ((403, "not_in_plan"), (422, "response_too_large"), (503, "forecasts_not_live"), (404, "not_found")):
-        answers.update(status=status, body={"error": code, "message": "m"})
+    # bodies as the server sends them: 503 is unavailable with reason forecasts_not_live; forecasts off is a plain-text 404
+    for status, code, body in ((403, "not_in_plan", {"error": "not_in_plan", "message": "m"}),
+                               (422, "response_too_large", {"error": "response_too_large", "message": "m"}),
+                               (503, "unavailable", {"error": "unavailable", "reason": "forecasts_not_live",
+                                                     "message": "m", "retry_after_s": 300}),
+                               (404, None, {})):
+        answers.update(status=status, body=body)
         for call in (lambda: forecast("https://mobs.ws", "tok", ["KLAX"]),
                      lambda: forecast_history("https://mobs.ws", "tok", "KLAX"),
                      lambda: forecast_runs("https://mobs.ws", "tok")):

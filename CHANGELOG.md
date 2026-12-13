@@ -2,6 +2,15 @@
 
 The official client is the Python package `mobs-ws` on PyPI. There is no JS package; the npm package was removed.
 
+## 0.21.1 (Python only)
+
+Docs, comments and tests only: no SDK behaviour changed, and no frame, call, field or default changed.
+
+- **README:** the unknown-model `bad_request` is the server's message, passed through as sent. It ends "this build serves" followed by the models the server accepts at that moment ("gfs, ecmwf, icon", or "gfs" alone while only `gfs` can be named). The text itself comes from the server, not the SDK.
+- **Comment:** `FORECAST_CHUNK` is also used when the client sends the rest of a partly refused frame again, not only after a reconnect.
+- **Tests:** a forecast name the strict check refuses (`LAX`, `coinbase`) raises `ValueError` and sends and stores nothing at every subscribe entry point and in the constructor; the REST error mocks in `test_v021.py` use the bodies the server sends (503 `unavailable` with `reason: forecasts_not_live`, a 404 with no `error`); the fixture/docs banned-word test also checks for dollar amounts and agency names; a comment says `history_depth_runs` is a hand-written summary.
+- **Not in this release:** no JS change, no tag, no PyPI publish by this pull request.
+
 ## 0.21.0 (Python only)
 
 Needs a server with forecasts turned on for the new calls. A server without them answers a forecast subscribe with an error (the forecast subscribe is a frame of its own, so nothing else changes) and the REST calls with 404 or 503. Everything from 0.20.x keeps working unchanged: no existing call, field or default changed, except the two small points under "Changed" below. This release is not published by this pull request.
