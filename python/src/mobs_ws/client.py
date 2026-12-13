@@ -21,6 +21,11 @@ exposed on last_error. Snapshot frames are marked cached. On
 reconnect, grants are re-subscribed with since_seq and boot_id so
 grant stations can be replayed (they cannot go on the handshake query).
 
+0.21.0 (server with forecasts, Python only): `ForecastRecord` / `ForecastDay`, forecast channels
+(`mobs.fcst.{icao|platform}`) with `subscribe(forecasts=[...], fcst_models=[...])` and
+`subscribe_forecasts()`, always sent as their own frame, `on_forecast` / `on_forecast_run`, `forecast_latest`,
+and the REST helpers `forecast()`, `forecast_history()` and `forecast_runs()`. Forecast frames never touch `seq`,
+`latest` or `on_record`; a server or an older client that does not know them ignores them.
 0.20.0 (Plans v2): a 409 `platform_not_selected` handshake refusal stops the client
 (`last_refusal`, `last_error`), 429/503 refusals back off and honour `Retry-After`, `kalshi` is a platform
 channel and `cli` a product, the v2 error codes, `platform_slug()` / `platform_name()`, `plan_state` and
@@ -52,12 +57,14 @@ import asyncio
 import json
 import os
 import random
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from websockets.asyncio.client import connect
@@ -87,6 +94,10 @@ ERROR_CODES = frozenset(
     }
 )
 CHANNEL_PRODUCTS = ("metar", "hf", "datis", "cli")
+FCST_PREFIX = "mobs.fcst."
+FORECAST_DETAILS = ("daily", "hourly")
+MAX_FORECAST_STATIONS = 100  # one REST request
+FORECAST_CHUNK = 50  # forecast channels per frame when they are sent again after a reconnect
 CHANNEL_PLATFORMS = ("polymarket", "polymarket-us", "kalshi")
 _SLUG_FOR_CHANNEL = {"kalshi": "kalshi", "polymarket": "polymarket_com", "polymarket-us": "polymarket_us"}
 _NAME_FOR_SLUG = {slug: name for name, slug in _SLUG_FOR_CHANNEL.items()}
@@ -481,6 +492,306 @@ def merge_datis(latest: dict[tuple[str, str], dict], record: dict) -> bool:
     return True
 
 
+def _str(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+@dataclass(frozen=True)
+class ForecastDay:
+    """One station day of a forecast record (an entry of `days`).
+
+    `basis` is `"local"` (the station's calendar day, daylight time included) or `"lst"` (midnight to midnight
+    local standard time, only for stations with a climate-report id). Temperatures are strings with one decimal,
+    exactly as the server sends them (like METAR records). `tmax_c` / `tmin_c` also use the model's own max/min
+    windows that lie inside the day; `*_sampled_c` use the instant samples only. `step_h` is the widest gap
+    between samples and `samples` their count. Model guidance, not an observation: it is not an official
+    settlement source and equals no platform's print.
+    """
+
+    date: str
+    basis: str
+    tmax_c: str | None = None
+    tmax_f: str | None = None
+    tmax_sampled_c: str | None = None
+    tmin_c: str | None = None
+    tmin_f: str | None = None
+    tmin_sampled_c: str | None = None
+    step_h: int | float | None = None
+    samples: int | float | None = None
+    day_complete: bool = False
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ForecastDay":
+        return cls(
+            date=str(data.get("date") or ""),
+            basis=str(data.get("basis") or ""),
+            tmax_c=_str(data.get("tmax_c")),
+            tmax_f=_str(data.get("tmax_f")),
+            tmax_sampled_c=_str(data.get("tmax_sampled_c")),
+            tmin_c=_str(data.get("tmin_c")),
+            tmin_f=_str(data.get("tmin_f")),
+            tmin_sampled_c=_str(data.get("tmin_sampled_c")),
+            step_h=data["step_h"] if isinstance(data.get("step_h"), (int, float)) and not isinstance(data["step_h"], bool) else None,
+            samples=data["samples"] if isinstance(data.get("samples"), (int, float)) and not isinstance(data["samples"], bool) else None,
+            day_complete=data.get("day_complete") is True,
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "date": self.date,
+            "basis": self.basis,
+            "tmax_c": self.tmax_c,
+            "tmax_f": self.tmax_f,
+            "tmax_sampled_c": self.tmax_sampled_c,
+            "tmin_c": self.tmin_c,
+            "tmin_f": self.tmin_f,
+            "tmin_sampled_c": self.tmin_sampled_c,
+            "step_h": self.step_h,
+            "samples": self.samples,
+            "day_complete": self.day_complete,
+        }
+
+
+@dataclass(frozen=True)
+class ForecastHour:
+    """One hourly point (`hourly`, only with `detail="hourly"`)."""
+
+    time: str
+    temp_c: str | None = None
+    temp_f: str | None = None
+    dewpoint_c: str | None = None
+    dewpoint_f: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ForecastHour":
+        return cls(str(data.get("time") or ""), _str(data.get("temp_c")), _str(data.get("temp_f")),
+                   _str(data.get("dewpoint_c")), _str(data.get("dewpoint_f")))
+
+    def to_dict(self) -> dict:
+        return {"time": self.time, "temp_c": self.temp_c, "temp_f": self.temp_f, "dewpoint_c": self.dewpoint_c,
+                "dewpoint_f": self.dewpoint_f}
+
+
+@dataclass(frozen=True)
+class ForecastGrid:
+    """`grid`: where the model value was taken. `km` is the distance to the nearest grid point;
+    `interp` is `"bilinear"` (regular grids) or `"idw3"` (ICON's native grid), None when unknown."""
+
+    lat: str | None = None
+    lon: str | None = None
+    km: str | None = None
+    interp: str | None = None
+    station_elev_m: int | float | None = None
+    model_elev_m: int | float | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ForecastGrid":
+        def num(value: Any) -> int | float | None:
+            return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+        return cls(_str(data.get("lat")), _str(data.get("lon")), _str(data.get("km")), _str(data.get("interp")),
+                   num(data.get("station_elev_m")), num(data.get("model_elev_m")))
+
+    def to_dict(self) -> dict:
+        return {"lat": self.lat, "lon": self.lon, "km": self.km, "interp": self.interp,
+                "station_elev_m": self.station_elev_m, "model_elev_m": self.model_elev_m}
+
+
+@dataclass(frozen=True)
+class ForecastRecord:
+    """One station, one model, one run (`data[]` of `new_forecast_arrived` and of `GET /v1/forecast/*`).
+
+    `model` is `"gfs"`, `"ecmwf"` or `"icon"`. `run_time` is the model cycle (UTC); `revision` rises by one
+    for each new run of a (station, model); `run_age_s` is the age when the frame or body was built.
+    `horizon_h` is the last forecast hour in the record. `hourly` is None unless the request asked for hourly
+    detail. `attribution` is the model's licence and source line: show it wherever you show the values.
+    Model guidance: not an official forecast, and not an official settlement source. MOBS is unaffiliated with
+    any platform. The dataclass is hashable; `key` is the dedupe key.
+    """
+
+    station: str
+    model: str
+    source: str
+    run_time: str
+    receipt_time: str
+    run_age_s: int | None
+    revision: int | None
+    supersedes: str | None
+    change: str
+    horizon_h: int | None
+    grid: ForecastGrid
+    days: tuple[ForecastDay, ...]
+    hourly: tuple[ForecastHour, ...] | None
+    attribution: str
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ForecastRecord":
+        days = data.get("days")
+        hourly = data.get("hourly")
+        return cls(
+            station=str(data.get("station") or "").upper(),
+            model=str(data.get("model") or ""),
+            source=str(data.get("source") or ""),
+            run_time=str(data.get("run_time") or ""),
+            receipt_time=str(data.get("receipt_time") or ""),
+            run_age_s=_int(data.get("run_age_s")),
+            revision=_int(data.get("revision")),
+            supersedes=_str(data.get("supersedes")),
+            change=str(data.get("change") or ""),
+            horizon_h=_int(data.get("horizon_h")),
+            grid=ForecastGrid.from_dict(data["grid"] if isinstance(data.get("grid"), dict) else {}),
+            days=tuple(ForecastDay.from_dict(d) for d in days if isinstance(d, dict)) if isinstance(days, list) else (),
+            hourly=tuple(ForecastHour.from_dict(h) for h in hourly if isinstance(h, dict))
+            if isinstance(hourly, list) else None,
+            attribution=str(data.get("attribution") or ""),
+        )
+
+    @property
+    def key(self) -> tuple[str, str, str, int | None]:
+        """(station, model, run_time, revision): the server's dedupe key."""
+        return (self.station, self.model, self.run_time, self.revision)
+
+    def day(self, date: str, basis: str = "local") -> ForecastDay | None:
+        """The entry for a YYYY-MM-DD date and basis (`"local"` or `"lst"`), or None."""
+        for item in self.days:
+            if item.date == date and item.basis == basis:
+                return item
+        return None
+
+    def to_dict(self) -> dict:
+        """The server's shape and field order (`run_age_s` as received)."""
+        return {
+            "station": self.station,
+            "model": self.model,
+            "source": self.source,
+            "run_time": self.run_time,
+            "receipt_time": self.receipt_time,
+            "run_age_s": self.run_age_s,
+            "revision": self.revision,
+            "supersedes": self.supersedes,
+            "change": self.change,
+            "horizon_h": self.horizon_h,
+            "grid": self.grid.to_dict(),
+            "days": [d.to_dict() for d in self.days],
+            "hourly": None if self.hourly is None else [h.to_dict() for h in self.hourly],
+            "attribution": self.attribution,
+        }
+
+
+def _run_seconds(text: str) -> float | None:
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def forecast_key(record: dict) -> tuple[str, str]:
+    return (str(record.get("station") or "").upper(), str(record.get("model") or ""))
+
+
+def forecast_newer(incoming: dict, held: dict) -> bool:
+    """True when `incoming` should replace `held` for the same (station, model): a later `run_time`, or the
+    same run with a higher `revision`, or the same run and revision that now carries `hourly` (the socket
+    asked for more detail). The same key again, or an older run, never replaces. Times are compared as instants (`Z` or `+00:00`), as text when one does not parse."""
+    run, held_run = str(incoming.get("run_time") or ""), str(held.get("run_time") or "")
+    if run != held_run:
+        when, held_when = _run_seconds(run), _run_seconds(held_run)
+        if when is not None and held_when is not None:
+            if when != held_when:  # `Z` and `+00:00` spell the same instant
+                return when > held_when
+        else:
+            return run > held_run
+    rev, held_rev = _int(incoming.get("revision")), _int(held.get("revision"))
+    rev, held_rev = -1 if rev is None else rev, -1 if held_rev is None else held_rev  # a missing revision is the lowest
+    if rev != held_rev:
+        return rev > held_rev
+    return held.get("hourly") is None and isinstance(incoming.get("hourly"), list)
+
+
+def merge_forecast(latest: dict[tuple[str, str], dict], record: dict) -> bool:
+    """Keep the newest run per (station, model) in `latest`; True when `record` was stored."""
+    station, model = forecast_key(record)
+    if not station or not model or not isinstance(record.get("run_time"), str) or not record["run_time"]:
+        return False
+    held = latest.get((station, model))
+    if held is not None and not forecast_newer(record, held):
+        return False
+    latest[(station, model)] = dict(record)
+    return True
+
+
+FCST_PLATFORMS = ("kalshi", "polymarket", "polymarket-us")
+
+
+def forecast_channel(target: str) -> str:
+    """`mobs.fcst.{icao|platform}`, lower case: forecast_channel("KLAX") == "mobs.fcst.klax"; platforms are
+    `kalshi`, `polymarket` and `polymarket-us`. A full channel name is returned as it is (lower case)."""
+    name = str(target).strip().lower()
+    if name.startswith(FCST_PREFIX):
+        name = name[len(FCST_PREFIX):]
+    if not (re.fullmatch(r"[a-z0-9]{4}", name) or name in FCST_PLATFORMS):
+        raise ValueError("target must be a four-character ICAO code or a platform name (kalshi, polymarket, polymarket-us)")
+    return FCST_PREFIX + name
+
+
+def _targets(items: Any) -> list[str]:
+    """`forecasts=` as a list of channel names: None is empty and one string is one target (never its letters)."""
+    if items is None:
+        return []
+    if isinstance(items, str):
+        items = [items]
+    out: list[str] = []
+    for item in list(items):
+        name = forecast_channel(item)
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _check_models(models: Any) -> list[str] | None:
+    """A list of model ids, lower case. Only the shape is checked here (the server names the models it
+    serves, so a new model needs no new SDK)."""
+    if models is None:
+        return None
+    if isinstance(models, str):
+        models = [models]
+    out: list[str] = []
+    for item in models:
+        name = str(item).strip().lower()
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{1,15}", name):
+            raise ValueError("fcst_models must be a list of model ids such as 'gfs', 'ecmwf' or 'icon'")
+        if name not in out:
+            out.append(name)
+    if not out:
+        raise ValueError("fcst_models must not be empty")
+    return out
+
+
+def _check_detail(detail: str | None) -> str | None:
+    if detail is None:
+        return None
+    if detail not in FORECAST_DETAILS:
+        raise ValueError("fcst_detail must be 'daily' or 'hourly'")
+    return detail
+
+
+FORECAST_REFUSALS = frozenset({"not_in_plan", "airport_limit", "invalid_airports", "bad_request"})
+
+
+def _is_forecast_error(message: dict) -> bool:
+    """A refusal that is about forecasts: `reason: forecasts_not_live`, or `channels` that are all `mobs.fcst.*` (the
+    server names the forecast channels in every forecast refusal; a mixed list is not one)."""
+    channels = message.get("channels")
+    return message.get("reason") == "forecasts_not_live" or (
+        isinstance(channels, list) and bool(channels) and all(str(item).lower().startswith(FCST_PREFIX) for item in channels)
+    )
+
+
 def _check_fields(fields: str | None) -> str | None:
     if fields is None:
         return None
@@ -580,9 +891,17 @@ def platforms_url(base: str, name: str | None = None) -> str:
     return urllib.parse.urlunsplit((scheme, netloc, path, "", ""))
 
 
-def _get_json(target: str, token: str | None) -> tuple[int, dict]:
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    request = urllib.request.Request(target, headers=headers)
+def _get_json(target: str, token: str | None, *, unredirected: bool = False) -> tuple[int, dict]:
+    """GET and decode. The forecast helpers pass `unredirected=True`: the key then goes in a header urllib does not
+    copy to a redirect target (so a redirect never carries it anywhere, including back to the same host). The older
+    helpers keep their 0.20 behaviour."""
+    if unredirected:
+        request = urllib.request.Request(target)
+        if token:
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
+    else:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        request = urllib.request.Request(target, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             return response.status, json.loads(response.read().decode())
@@ -608,6 +927,83 @@ def fetch_station(url: str, token: str, product: str, icao: str) -> dict:
 def fetch_platforms(url: str, name: str | None = None) -> dict:
     """GET /v1/platforms (or /v1/platforms/{name}); public, no key. Raises ``MobsHTTPError``."""
     status, body = _get_json(platforms_url(url, name), None)
+    if status != 200:
+        raise MobsHTTPError(status, body)
+    return body
+
+
+def forecast_url(base: str, airports: list[str] | None = None, *, platform: str | None = None,
+                 models: list[str] | None = None, detail: str | None = None) -> str:
+    """`/v1/forecast/latest?airports=..&models=..&detail=..` (or `platform=..`) on the server behind `base`."""
+    if (not airports) == (platform is None):
+        raise ValueError("give airports=[...] or platform=..., not both and not neither")
+    scheme, netloc = _http_base(base)
+    params: dict[str, str] = {}
+    if airports:
+        codes: list[str] = []
+        for code in ([airports] if isinstance(airports, str) else list(airports)):
+            code = str(code).strip().upper()
+            if not re.fullmatch(r"[A-Z0-9]{4}", code):
+                raise ValueError("airports must be four-character ICAO codes")
+            if code not in codes:
+                codes.append(code)
+        if len(codes) > MAX_FORECAST_STATIONS:
+            raise ValueError(f"at most {MAX_FORECAST_STATIONS} stations per request")
+        params["airports"] = ",".join(codes)
+    else:
+        name = _NAME_FOR_SLUG.get(str(platform).strip().lower(), str(platform))  # also the SDK's own slugs (polymarket_com)
+        params["platform"] = forecast_channel(name)[len(FCST_PREFIX):]
+    names = _check_models(models)
+    if names:
+        params["models"] = ",".join(names)
+    if _check_detail(detail):
+        params["detail"] = detail
+    return urllib.parse.urlunsplit((scheme, netloc, "/v1/forecast/latest", urllib.parse.urlencode(params), ""))
+
+
+def forecast(url: str, token: str, airports: list[str] | None = None, *, platform: str | None = None,
+             models: list[str] | None = None, detail: str | None = None) -> list[ForecastRecord]:
+    """GET /v1/forecast/latest: the newest run per station and model, as `ForecastRecord` (the key needs the
+    `latest` scope and a plan with forecasts). Give `airports` (at most 100) or `platform` (`kalshi`,
+    `polymarket`, `polymarket-us`). `models` defaults to every model the server serves; `detail` is
+    `"daily"` (default) or `"hourly"`. Raises `MobsHTTPError` on any non-200 answer (`code` is the server's
+    `error`: `not_in_plan`, `invalid_airports`, `airport_limit`, `bad_request`, `response_too_large`,
+    `rate_limited`, `unavailable` with no run loaded)."""
+    status, body = _get_json(forecast_url(url, airports, platform=platform, models=models, detail=detail), token, unredirected=True)
+    if status != 200:
+        raise MobsHTTPError(status, body)
+    return [ForecastRecord.from_dict(row) for row in body.get("data") or [] if isinstance(row, dict)]
+
+
+def forecast_history(url: str, token: str, icao: str, *, model: str | None = None, limit: int | None = None) -> dict:
+    """GET /v1/forecast/{icao}/runs: the whole body, `{"station", "model", "runs": [...]}`, newest first; each run
+    has `run_time`, `receipt_time`, `revision` and `days` (daily highs and lows only). `limit` is 1 to 120;
+    how far back it goes depends on the plan: Sandbox and Platform 7 days, Pro and plain file tokens 30 days, other grants 7 days (`limit` only
+    trims what the plan allows). Raises `MobsHTTPError` on any non-200 answer."""
+    scheme, netloc = _http_base(url)
+    params: dict[str, str] = {}
+    if model is not None:
+        params["model"] = (_check_models([model]) or [""])[0]
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 120:
+            raise ValueError("limit must be 1 to 120")
+        params["limit"] = str(limit)
+    code = str(icao).strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{4}", code):
+        raise ValueError("icao must be a four-character ICAO code (history is per station)")
+    target = urllib.parse.urlunsplit((scheme, netloc, f"/v1/forecast/{code}/runs", urllib.parse.urlencode(params), ""))
+    status, body = _get_json(target, token, unredirected=True)
+    if status != 200:
+        raise MobsHTTPError(status, body)
+    return body
+
+
+def forecast_runs(url: str, token: str | None = None) -> dict:
+    """GET /v1/forecast/runs: which models are live. Without a key (or on Sandbox) each model has `state`
+    (`"ok"` or `"late"`); a key with full timing also gets `run_time`, `receipt_time`, `run_age_s`, `stations` and
+    `next_run_due`. Not rate limited. Raises `MobsHTTPError` on any non-200 answer."""
+    scheme, netloc = _http_base(url)
+    status, body = _get_json(urllib.parse.urlunsplit((scheme, netloc, "/v1/forecast/runs", "", "")), token, unredirected=True)
     if status != 200:
         raise MobsHTTPError(status, body)
     return body
@@ -722,6 +1118,11 @@ class MetarClient:
         on_hf: Callable[[dict], Any] | None = None,
         fields: str | None = None,
         on_revision: Callable[[dict], Any] | None = None,
+        forecasts: list[str] | None = None,
+        fcst_models: list[str] | None = None,
+        fcst_detail: str | None = None,
+        on_forecast: Callable[[dict], Any] | None = None,
+        on_forecast_run: Callable[[dict], Any] | None = None,
     ) -> None:
         self.url = url
         self.token = resolve_token(token)
@@ -789,6 +1190,27 @@ class MetarClient:
         # the newest MAX_OLDER_PER_STATION obs_times per station.
         self.on_revision = on_revision
         self.older: dict[str, dict[str, dict]] = {}
+        # 0.21.0: forecasts. Never on the handshake: they are sent as their own subscribe frame after the first
+        # subscription_updated of each socket (so a server without forecasts, or one rolled back, never costs a
+        # METAR subscription), and restored the same way on reconnect.
+        self.forecasts: list[str] = _targets(forecasts)
+        self.fcst_models: list[str] | None = _check_models(fcst_models)
+        self.fcst_detail: str | None = _check_detail(fcst_detail)
+        self.on_forecast = on_forecast
+        self.on_forecast_run = on_forecast_run
+        self.forecast_latest: dict[tuple[str, str], dict] = {}  # (station, model) -> newest record
+        self.forecast_runs: dict[str, dict] = {}  # model -> the newest forecast_run_ready
+        self.held_forecast: list[str] = []  # subscription_updated.fcst_icaos
+        self.held_fcst_models: list[str] = []
+        self.held_fcst_detail: str | None = None
+        self.last_forecast_error: dict | None = None  # the last refusal of a forecast subscribe (also last_error)
+        self._forecast_pending = False
+        # Names a plan or allowance refusal (not_in_plan, airport_limit) held back: kept, and sent last after a
+        # reconnect. Names the server said have no forecast (invalid_airports) are dropped and listed here.
+        self._forecast_refused: set[str] = set()
+        self.forecast_dropped: list[str] = []
+        self._fcst_opts_sent = False  # fcst_models / fcst_detail went out on this socket
+        self._fcst_resend = False  # a refusal named only part of a frame: send the rest again
         if state:
             self.states.append(str(state).upper())
         if bbox:
@@ -813,7 +1235,7 @@ class MetarClient:
         )
 
     def has_grants(self) -> bool:
-        return bool(self.states or self.bboxes or self.platforms or self.channels)
+        return bool(self.states or self.bboxes or self.platforms or self.channels)  # forecasts are not grants
 
     def handle_frame(self, message: dict) -> None:
         kind = message.get("type")
@@ -832,6 +1254,11 @@ class MetarClient:
             self.held_cli = [str(item).upper() for item in message.get("cli_icaos") or []]
             self.held_hf = [str(item).upper() for item in message.get("hfmetar_icaos") or []]
             self.held_fields = message.get("fields") if isinstance(message.get("fields"), str) else None
+            self.held_forecast = [str(item).upper() for item in message.get("fcst_icaos") or []]
+            self.held_fcst_models = [str(item) for item in message.get("fcst_models") or []]
+            self.held_fcst_detail = message.get("fcst_detail") if isinstance(message.get("fcst_detail"), str) else None
+            if not self._session_open and self.forecasts:
+                self._forecast_pending = True
             self.plan_state = message["plan_state"] if isinstance(message.get("plan_state"), dict) else None
             self.lag = message["lag"] if isinstance(message.get("lag"), dict) else None
             self._note_datis(message)
@@ -844,7 +1271,30 @@ class MetarClient:
             # current seq, and would skip replay frames not yet received.
         elif kind == "error":
             self.last_error = message
-            if message.get("code") in {"not_in_plan", "unavailable"} and str(message.get("message") or "").startswith(
+            if _is_forecast_error(message):
+                # A refused forecast subscribe (or the soft forecasts_not_live). It is its own frame, so nothing
+                # else was affected; a data-product refusal below must not read it.
+                self.last_forecast_error = message
+                if message.get("code") in FORECAST_REFUSALS and isinstance(message.get("channels"), list):
+                    # The server applies nothing from a refused subscribe, so one refused name must not cost the
+                    # others on every reconnect.
+                    named = {str(item).strip().lower() for item in message["channels"]}
+                    seen = (len(self.forecast_dropped), len(self._forecast_refused))
+                    if message.get("code") == "invalid_airports":
+                        # No forecast for that station, and there will not be one: stop sending it.
+                        self.forecasts = [name for name in self.forecasts if name not in named]
+                        self.forecast_dropped += [name for name in sorted(named) if name not in self.forecast_dropped]
+                        self._forecast_refused -= named
+                    else:
+                        # not_in_plan and airport_limit can pass later (plan restored, another socket closed): keep
+                        # the names and send them after the others; never touch one this socket already holds.
+                        held = {FCST_PREFIX + icao.lower() for icao in self.held_forecast}
+                        self._forecast_refused |= {name for name in named if name in self.forecasts and name not in held}
+                    if self._session_open and (len(self.forecast_dropped), len(self._forecast_refused)) != seen:
+                        # The refused frame applied nothing, so the names that were fine in it are not held either:
+                        # send them again now. It stops by itself: each round must park or drop a name not seen before.
+                        self._fcst_resend = True
+            elif message.get("code") in {"not_in_plan", "unavailable"} and str(message.get("message") or "").startswith(
                 "Direct feeds (experimental)"
             ):
                 # The Direct feeds opt-in was refused (and dropped). Detected by the server's message prefix, which
@@ -857,6 +1307,30 @@ class MetarClient:
             self._apply_resume(self._fetch_rows(self.held_icaos or self.airports))
             if message.get("datis_fallback") and self.held_datis:
                 self._apply_datis(self.fetch_datis_latest(self.url, self.token, self.held_datis))
+        elif kind == "new_forecast_arrived":
+            # Never advances seq: forecast frames carry the current seq but are not in the replay buffer. Cached
+            # and snapshot copies are deduped like live ones (the server may resend the newest run).
+            data = message.get("data")
+            self.last_forecast_error = None  # forecasts are flowing: the last refusal is history
+            for rec in data if isinstance(data, list) else [data] if isinstance(data, dict) else []:
+                if isinstance(rec, dict) and merge_forecast(self.forecast_latest, rec) and self.on_forecast is not None:
+                    self.on_forecast(self.forecast_latest[forecast_key(rec)])
+        elif kind == "forecast_run_ready":
+            model, run = message.get("model"), message.get("run_time")
+            if isinstance(model, str) and isinstance(run, str):
+                held = self.forecast_runs.get(model)
+                before = str(held.get("run_time") or "") if held is not None else ""
+                new_s, old_s = _run_seconds(run), _run_seconds(before)
+                if new_s is not None and old_s is not None:  # Z and +00:00 are the same instant
+                    newer, same = new_s > old_s, new_s == old_s
+                else:
+                    newer, same = run > before, run == before
+                if held is None or newer:
+                    self.forecast_runs[model] = message
+                    if self.on_forecast_run is not None:
+                        self.on_forecast_run(message)
+                elif same:
+                    self.forecast_runs[model] = message  # the station count may have grown; no second callback
         elif kind == "new_datis_arrived":
             self._apply_datis(message.get("data") or [])
             if message.get("cached") is not True and message.get("seq") is not None:
@@ -1151,18 +1625,135 @@ class MetarClient:
                     held.add(code)
 
     async def subscribe(self, icaos: list[str] | None = None, **fields: Any) -> None:
-        """Send a mid-session subscribe. Pass filter=, delta=, state=, bbox=, or platform=."""
+        """Send a mid-session subscribe. Pass filter=, delta=, state=, bbox=, or platform=.
+
+        0.21.0: `forecasts=[...]` (ICAO codes or `kalshi` / `polymarket` / `polymarket-us`), `fcst_models=[...]` and
+        `fcst_detail=` are sent as their own frame (see `subscribe_forecasts`), after the METAR frame when there is
+        one; a call that has only those sends only the forecast frame. A `mobs.fcst.*` name in `channels=` is taken
+        out of the METAR frame and sent the same way."""
+        forecasts = fields.pop("forecasts", None)
+        models = fields.pop("fcst_models", None)
+        detail = fields.pop("fcst_detail", None)
+        given = fields.pop("channels", None)
+        extra: list[str] = []
+        if given is not None:
+            listed = [str(item).strip().lower() for item in ([given] if isinstance(given, str) else list(given))]
+            extra = [name for name in listed if name.startswith(FCST_PREFIX)]
+            rest = [name for name in listed if not name.startswith(FCST_PREFIX)]
+            if rest or not extra:
+                fields["channels"] = rest
+        wants_forecast = forecasts is not None or models is not None or detail is not None or bool(extra)
+        names = _targets(forecasts)  # all checked before anything is sent
+        names += [name for name in _targets(extra) if name not in names]
+        models, detail = _check_models(models), _check_detail(detail)
+        if not wants_forecast or icaos is not None or fields:
+            ws = self._ws
+            if ws is not None:
+                body = self.subscribe_body(icaos if icaos is not None else [], **fields)
+                self._remember_outgoing_grants(body)
+                await ws.send(json.dumps(body))
+        if wants_forecast:
+            await self.subscribe_forecasts(names, models=models, detail=detail)
+
+    def forecast_body(self, targets: list[str] | None = None, *, models: list[str] | None = None,
+                      detail: str | None = None) -> dict[str, Any]:
+        """The forecast subscribe frame (exact wire format): `channels` `mobs.fcst.*` and, when given,
+        `fcst_models` and `fcst_detail`. Nothing else rides in it."""
+        body: dict[str, Any] = {"action": "subscribe"}
+        if targets:
+            body["channels"] = [forecast_channel(item) for item in targets]
+        names = _check_models(models)
+        if names is not None:
+            body["fcst_models"] = names
+        if _check_detail(detail) is not None:
+            body["fcst_detail"] = detail
+        return body
+
+    def forecast_reconnect_bodies(self) -> list[dict[str, Any]]:
+        """The frames that restore forecast subscriptions after a reconnect (none without stations): `fcst_models` /
+        `fcst_detail` first, then the stations in chunks of 50 channels. Never any METAR key."""
+        if not self.forecasts:
+            return []
+        bodies: list[dict[str, Any]] = []
+        options = self.forecast_body(None, models=self.fcst_models, detail=self.fcst_detail)
+        if len(options) > 1:
+            bodies.append(options)
+        good = [name for name in self.forecasts if name not in self._forecast_refused]
+        parked = [name for name in self.forecasts if name in self._forecast_refused]
+        for group in (good, parked):  # parked names (refused by plan or allowance before) go last, in frames of their own
+            for start in range(0, len(group), FORECAST_CHUNK):
+                bodies.append(self.forecast_body(group[start:start + FORECAST_CHUNK]))
+        return bodies
+
+    async def subscribe_forecasts(self, targets: list[str] | None = None, *, models: list[str] | None = None,
+                                  detail: str | None = None) -> None:
+        """Subscribe forecast stations (`"KLAX"` or a platform name) in their own frame, never mixed with METAR
+        channels. `models` (`fcst_models`) and `detail` (`"daily"` or `"hourly"`) apply to every forecast station on
+        this socket and are kept for reconnects, as are the stations; options set at construction go out in a frame
+        of their own before the first stations of each socket. A refusal whose `channels` are all `mobs.fcst.*` (`not_in_plan`, `airport_limit`,
+        `invalid_airports`) or the soft `unavailable` with `reason: forecasts_not_live` lands on
+        `last_forecast_error` (and `last_error`), which stays until the next forecast error or forecast data. After
+        a reconnect, an `invalid_airports` name is not sent again (it is listed in `forecast_dropped`), and a
+        `not_in_plan` or `airport_limit` name is sent again, last. A refused frame applies nothing, options included. A server without forecasts answers the frame with an error: because
+        it is a frame of its own, nothing else changes."""
+        body = self.forecast_body(_targets(targets), models=models, detail=detail)
+        for name in body.get("channels", []):
+            if name not in self.forecasts:
+                self.forecasts.append(name)
+        if "fcst_models" in body:
+            self.fcst_models = list(body["fcst_models"])
+            for key in [key for key in self.forecast_latest if key[1] not in self.fcst_models]:
+                del self.forecast_latest[key]  # a narrowed model list drops the runs it no longer covers
+        if "fcst_detail" in body:
+            self.fcst_detail = body["fcst_detail"]
         ws = self._ws
-        if ws is None:
-            return
-        body = self.subscribe_body(icaos if icaos is not None else [], **fields)
-        self._remember_outgoing_grants(body)
-        await ws.send(json.dumps(body))
+        if ws is not None:
+            stored: dict[str, Any] = {}
+            if self.fcst_models:
+                stored["fcst_models"] = list(self.fcst_models)
+            if self.fcst_detail:
+                stored["fcst_detail"] = self.fcst_detail
+            if "fcst_models" in body or "fcst_detail" in body:
+                for key, value in stored.items():  # an options frame carries both stored keys
+                    body.setdefault(key, value)
+            elif body.get("channels") and not self._fcst_opts_sent and stored:
+                # The options this client was built with (or set earlier) go to a socket that has not heard them,
+                # in a frame of their own before the stations (as on a reconnect): a refused station cannot cost them.
+                self._fcst_opts_sent = True
+                await ws.send(json.dumps({"action": "subscribe", **stored}))
+            if len(body) > 1:
+                if "fcst_models" in body or "fcst_detail" in body:
+                    self._fcst_opts_sent = True
+                await ws.send(json.dumps(body))
+
+    async def unsubscribe_forecasts(self, targets: list[str]) -> None:
+        """Drop forecast stations (and their held runs); METAR channels are untouched."""
+        names = _targets(targets)
+        self.forecasts = [name for name in self.forecasts if name not in names]
+        gone = {name[len(FCST_PREFIX):].upper() for name in names}
+        for key in [key for key in self.forecast_latest if key[0] in gone]:
+            del self.forecast_latest[key]
+        ws = self._ws
+        if ws is not None and names:
+            await ws.send(json.dumps({"action": "unsubscribe", "channels": names}))
 
     async def unsubscribe(self, icaos: list[str] | None = None, **fields: Any) -> None:
-        """Send a mid-session unsubscribe for icaos and/or a grant."""
+        """Send a mid-session unsubscribe for icaos and/or a grant. `forecasts=[...]` and any `mobs.fcst.*` name in
+        `channels=` go through `unsubscribe_forecasts` (their own frame)."""
+        forecasts = fields.pop("forecasts", None)
+        given = fields.pop("channels", None)
+        names = _targets(forecasts)
+        if given is not None:
+            listed = [str(item).strip().lower() for item in ([given] if isinstance(given, str) else list(given))]
+            names += [name for name in _targets([n for n in listed if n.startswith(FCST_PREFIX)]) if name not in names]
+            rest = [name for name in listed if not name.startswith(FCST_PREFIX)]
+            if rest or not names:
+                fields["channels"] = rest
+        only_forecasts = (forecasts is not None or bool(names)) and icaos is None and not fields
         ws = self._ws
-        if ws is None:
+        if only_forecasts or ws is None:
+            if names:
+                await self.unsubscribe_forecasts(names)
             return
         body: dict[str, Any] = {"action": "unsubscribe"}
         if icaos is not None:
@@ -1177,6 +1768,8 @@ class MetarClient:
             if key not in {"state", "bbox", "platform"}:
                 body[key] = value
         await ws.send(json.dumps(body))
+        if names:  # the forecast frame follows the METAR one
+            await self.unsubscribe_forecasts(names)
 
     async def subscribe_channels(self, channels: list[str]) -> None:
         """Subscribe named channels (``mobs.metar.ksea``, ``mobs.hf.kord``, ``mobs.metar.polymarket``).
@@ -1186,21 +1779,27 @@ class MetarClient:
         Refusals come back as ``error`` frames on ``last_error`` (``unknown_channel``,
         ``unknown_platform``, ``not_in_plan``, ``airport_limit``)."""
         names = [str(item).strip().lower() for item in channels]
+        forecast_names = _targets([name for name in names if name.startswith(FCST_PREFIX)])  # checked before any send
+        names = [name for name in names if not name.startswith(FCST_PREFIX)]
         for name in names:
             if name not in self.channels:
                 self.channels.append(name)
         ws = self._ws
-        if ws is None:
-            return
-        await ws.send(json.dumps({"action": "subscribe", "channels": names}))
+        if ws is not None and (names or not forecast_names):
+            await ws.send(json.dumps({"action": "subscribe", "channels": names}))
+        if forecast_names:  # 0.21.0: forecast channels never share a frame with METAR channels, and follow it
+            await self.subscribe_forecasts(forecast_names)
 
     async def unsubscribe_channels(self, channels: list[str]) -> None:
         names = [str(item).strip().lower() for item in channels]
+        forecast_names = _targets([name for name in names if name.startswith(FCST_PREFIX)])
+        names = [name for name in names if not name.startswith(FCST_PREFIX)]
         self.channels = [name for name in self.channels if name not in names]
         ws = self._ws
-        if ws is None:
-            return
-        await ws.send(json.dumps({"action": "unsubscribe", "channels": names}))
+        if ws is not None and (names or not forecast_names):
+            await ws.send(json.dumps({"action": "unsubscribe", "channels": names}))
+        if forecast_names:
+            await self.unsubscribe_forecasts(forecast_names)
 
     def _require_datis(self) -> None:
         if self.datis_supported is False:
@@ -1272,11 +1871,32 @@ class MetarClient:
         if self._datis_types_pending and ws is not None:
             self._datis_types_pending = False
             await ws.send(json.dumps({"action": "subscribe", "datis": list(self.datis), "datis_types": list(self.datis_types or [])}))
-        if not self._grant_resume_pending or ws is None:
-            return
-        self._grant_resume_pending = False
-        for body in self.reconnect_subscribe_bodies():
-            await ws.send(json.dumps(body))
+        if self._grant_resume_pending and ws is not None:
+            self._grant_resume_pending = False
+            for body in self.reconnect_subscribe_bodies():
+                await ws.send(json.dumps(body))
+        if self._fcst_resend and ws is not None and self._session_open:
+            self._fcst_resend = False
+            held = {FCST_PREFIX + icao.lower() for icao in self.held_forecast}
+            rest = [name for name in self.forecasts if name not in self._forecast_refused and name not in held]
+            if rest:
+                options = self.forecast_body(None, models=self.fcst_models, detail=self.fcst_detail)
+                if len(options) > 1:  # the refused frame applied nothing, its options included: same options, own frame
+                    await ws.send(json.dumps(options))
+                    self._fcst_opts_sent = True
+            for start in range(0, len(rest), FORECAST_CHUNK):
+                await ws.send(json.dumps(self.forecast_body(rest[start:start + FORECAST_CHUNK])))
+        if self._forecast_pending and ws is not None:
+            # Forecasts come last (the METAR resume and its replay are not queued behind forecast snapshots), once per
+            # socket, after the first subscription_updated: the options in a frame of their own, then the stations in
+            # chunks, so one refused name or option cannot cost the rest.
+            self._forecast_pending = False
+            bodies = self.forecast_reconnect_bodies()
+            self._forecast_refused.clear()  # a name refused again is parked again by its refusal
+            for body in bodies:
+                if "fcst_models" in body or "fcst_detail" in body:
+                    self._fcst_opts_sent = True
+                await ws.send(json.dumps(body))
 
     def stop(self) -> None:
         self._stop.set()
@@ -1322,6 +1942,9 @@ class MetarClient:
                     for held in bucket.values():
                         held["_live"] = False
                 self._session_open = False
+                self._forecast_pending = False
+                self._fcst_opts_sent = False
+                self._fcst_resend = False
                 self._grant_resume_pending = False
                 self._datis_types_pending = False
                 async for text in ws:
