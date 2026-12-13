@@ -8,6 +8,7 @@ No network: REST goes to a local server that answers with the captured bodies.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -213,7 +214,7 @@ def test_history_body_is_returned_whole_and_its_days_parse_as_forecast_days(serv
 
 
 def test_history_depth_per_grant_is_the_servers_and_the_docs_say_so():
-    depth = REST["history_depth_runs"]  # a run 9 days old and two recent ones: a 7 day grant cannot see the first
+    depth = REST["history_depth_runs"]  # a hand-written summary of the captured history lengths, not a server body; a run 9 days old and two recent ones: a 7 day grant cannot see the first
     assert depth == {"platform_7_days": 2, "file_token_30_days": 3, "other_grant_7_days": 2}
     text = (HERE.parent / "README.md").read_text(encoding="utf-8")
     phrase = "Sandbox and Platform 7 days, Pro and plain file tokens 30 days, other grants 7 days"
@@ -252,3 +253,6 @@ def test_fixture_and_docs_carry_no_banned_words():
     text = json.dumps(DOC) + (HERE.parent / "README.md").read_text(encoding="utf-8") + (HERE.parent.parent / "CHANGELOG.md").read_text(encoding="utf-8")
     for word in ("de" + "layed", "metar" + ".ws", "coming " + "soon"):
         assert word not in text.lower()
+    assert not re.search(r"\$\s?\d", text)  # no dollar amounts
+    agencies = re.compile(r"\b(?:N" + "WS|NO" + "AA|NC" + "EP|DW" + "D)\b")  # case-sensitive; lower-case model ids are wire values
+    assert not agencies.findall(text)
