@@ -510,6 +510,10 @@ class ForecastDay:
     windows that lie inside the day; `*_sampled_c` use the instant samples only. `step_h` is the widest gap
     between samples and `samples` their count. Model guidance, not an observation: it is not an official
     settlement source and equals no platform's print.
+
+    `valid_from` / `valid_through` (0.22.0, `hrrr` only): the first and last forecast hour inside this day (UTC,
+    RFC 3339). An HRRR run reaches 18 or 48 hours ahead, so its first and last days are partial and these say which
+    part they cover. None for every other model, and None when the server sends null.
     """
 
     date: str
@@ -523,6 +527,8 @@ class ForecastDay:
     step_h: int | float | None = None
     samples: int | float | None = None
     day_complete: bool = False
+    valid_from: str | None = None
+    valid_through: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "ForecastDay":
@@ -538,6 +544,8 @@ class ForecastDay:
             step_h=data["step_h"] if isinstance(data.get("step_h"), (int, float)) and not isinstance(data["step_h"], bool) else None,
             samples=data["samples"] if isinstance(data.get("samples"), (int, float)) and not isinstance(data["samples"], bool) else None,
             day_complete=data.get("day_complete") is True,
+            valid_from=_str(data.get("valid_from")),
+            valid_through=_str(data.get("valid_through")),
         )
 
     def to_dict(self) -> dict:
@@ -553,6 +561,9 @@ class ForecastDay:
             "step_h": self.step_h,
             "samples": self.samples,
             "day_complete": self.day_complete,
+            # hrrr only: the server sends these two keys on hrrr days and never on other models' days
+            **({"valid_from": self.valid_from, "valid_through": self.valid_through}
+               if self.valid_from is not None or self.valid_through is not None else {}),
         }
 
 
@@ -605,7 +616,7 @@ class ForecastGrid:
 class ForecastRecord:
     """One station, one model, one run (`data[]` of `new_forecast_arrived` and of `GET /v1/forecast/*`).
 
-    `model` is `"gfs"`, `"ecmwf"` or `"icon"`. `run_time` is the model cycle (UTC); `revision` rises by one
+    `model` is `"gfs"`, `"ecmwf"`, `"icon"` or `"hrrr"` (0.22.0: HRRR, 28 stations, Platform and Pro). `run_time` is the model cycle (UTC); `revision` rises by one
     for each new run of a (station, model); `run_age_s` is the age when the frame or body was built.
     `horizon_h` is the last forecast hour in the record. `hourly` is None unless the request asked for hourly
     detail. `attribution` is the model's licence and source line: show it wherever you show the values.
@@ -764,7 +775,7 @@ def _check_models(models: Any) -> list[str] | None:
     for item in models:
         name = str(item).strip().lower()
         if not re.fullmatch(r"[a-z][a-z0-9_-]{1,15}", name):
-            raise ValueError("fcst_models must be a list of model ids such as 'gfs', 'ecmwf' or 'icon'")
+            raise ValueError("fcst_models must be a list of model ids such as 'gfs', 'ecmwf', 'icon' or 'hrrr'")
         if name not in out:
             out.append(name)
     if not out:
@@ -975,11 +986,14 @@ def forecast(url: str, token: str, airports: list[str] | None = None, *, platfor
     return [ForecastRecord.from_dict(row) for row in body.get("data") or [] if isinstance(row, dict)]
 
 
-def forecast_history(url: str, token: str, icao: str, *, model: str | None = None, limit: int | None = None) -> dict:
+def forecast_history(url: str, token: str, icao: str, *, model: str | None = None, limit: int | None = None,
+                     before: str | None = None) -> dict:
     """GET /v1/forecast/{icao}/runs: the whole body, `{"station", "model", "runs": [...]}`, newest first; each run
     has `run_time`, `receipt_time`, `revision` and `days` (daily highs and lows only). `limit` is 1 to 120;
     how far back it goes depends on the plan: Sandbox and Platform 7 days, Pro and plain file tokens 30 days, other grants 7 days (`limit` only
-    trims what the plan allows). Raises `MobsHTTPError` on any non-200 answer."""
+    trims what the plan allows). `before` (0.22.0, a server with HRRR on) is a run time such as
+    "2026-12-13T18:00:00Z": only runs older than it, to page back through the plan's window (pass the oldest
+    `run_time` of the previous page). A server without it answers 422. Raises `MobsHTTPError` on any non-200 answer."""
     scheme, netloc = _http_base(url)
     params: dict[str, str] = {}
     if model is not None:
@@ -988,6 +1002,10 @@ def forecast_history(url: str, token: str, icao: str, *, model: str | None = Non
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 120:
             raise ValueError("limit must be 1 to 120")
         params["limit"] = str(limit)
+    if before is not None:
+        if not isinstance(before, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", before):
+            raise ValueError("before must be a run time such as 2026-12-13T18:00:00Z")
+        params["before"] = before
     code = str(icao).strip().upper()
     if not re.fullmatch(r"[A-Z0-9]{4}", code):
         raise ValueError("icao must be a four-character ICAO code (history is per station)")

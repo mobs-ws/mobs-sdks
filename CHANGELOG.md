@@ -2,6 +2,15 @@
 
 The official client is the Python package `mobs-ws` on PyPI. There is no JS package; the npm package was removed.
 
+## 0.22.0 (Python only)
+
+For the HRRR model (High-Resolution Rapid Refresh), which a server turns on separately. Against a server without it nothing changes: every existing call, field and default is the same.
+
+- **Types:** `ForecastDay.valid_from` / `ForecastDay.valid_through` (str or None): on `hrrr` days, the first and last forecast hour inside the day (UTC). None for every other model. `to_dict` includes them only when set, so other models' days keep the server's shape.
+- **REST:** `forecast_history(..., before="2026-12-13T18:00:00Z")` asks only for runs older than that run time (paging back through the plan's history window). A malformed value raises ValueError before anything is sent; a server without HRRR answers 422.
+- **Docs:** `hrrr` in the README: Platform and Pro (plus v1 Pro, file tokens, comped and legacy paid), a default model for those plans, never Sandbox; the `not_in_plan` and `invalid_airports` refusals; 28 stations in the U.S. and Toronto (`models.hrrr.icaos` on `forecast_runs`); 24 runs a day. No SDK change is needed to subscribe: model ids are checked for shape only.
+- **Not in this release:** no JS change (there is no JS package), no tag, no PyPI publish.
+
 ## 0.21.1 (Python only)
 
 Docs, comments and tests only: no SDK behaviour changed, and no frame, call, field or default changed.
