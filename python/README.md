@@ -121,8 +121,9 @@ settlement source. Forecast records carry an `attribution` line: show it whereve
 - A rebuild request the server refuses (the plan or the station catalog changed while disconnected) is trimmed and
   sent again; what was dropped is on `client.restore_dropped`.
 - Heartbeat: while connected the client sends an application heartbeat (`{"op":"ping"}`) every 20 seconds and
-  reconnects when no `pong` answers it (15 seconds, or 30 while other frames are still arriving). `await
-  client.ping()` returns a round trip in seconds.
+  reconnects when the socket goes silent: no `pong` and no other frame for 15 seconds. The server answers a `ping`
+  once it has finished the request ahead of it, so a `pong` can come after a long replay or many snapshots; the
+  client keeps waiting while those frames keep arriving. `await client.ping()` returns a round trip in seconds.
 - Backoff: 1, 2, 4, ... seconds with jitter, capped at 60, reset once a socket stays up 10 seconds. A `429` or `503`
   handshake refusal waits at least its `Retry-After`; a `4429` close waits at least 15 seconds. The client keeps
   its own messages under the server's per-minute limit.
@@ -144,7 +145,8 @@ settlement source. Forecast records carry an `attribution` line: show it whereve
 
 `MobsRefusedError` has `status` (HTTP), `close_code`, `code`, `message`, `body`, `plan`, `upgrade_url`,
 `legacy_ws` and `is_legacy_key`. `client.last_refusal` keeps the last handshake refusal and `client.legacy_ws` is
-`"/v1/ws/metar"` when it said the key only has the legacy socket.
+`"/v1/ws/metar"` when it said the key only has the legacy socket. For a grandfathered Sandbox key, `message` names
+`MetarClient` (command line: `mobs-ws --v1`) and then quotes the server's text, which `body["message"]` keeps as sent.
 
 ```python
 from mobs_ws import MobsClient, MobsRefusedError
@@ -224,7 +226,8 @@ until you change your code: `MobsClient` never falls back to `/v1/ws/metar` and 
    with `429` once you are at your limit. Do not run both for the same account at once.
 2. **Grandfathered Sandbox keys stay on `MetarClient`.** `/v2/ws` refuses them with `403 websocket_not_in_plan`,
    the same code as Trial, but the body says `"plan": "sandbox"` and `"legacy_ws": "/v1/ws/metar"`:
-   `MobsRefusedError.is_legacy_key` is then True (Trial's body names the snapshot files instead).
+   `MobsRefusedError.is_legacy_key` is then True and its message names `MetarClient` (Trial's body names the
+   snapshot files instead).
 3. **Map the calls:**
 
 | `MetarClient` (`/v1/ws/metar`) | `MobsClient` (`/v2/ws`) |

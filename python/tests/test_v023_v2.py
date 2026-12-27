@@ -9,6 +9,7 @@ import time
 
 import pytest
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
 
 import mobs_ws
 from mobs_ws import (
@@ -529,6 +530,188 @@ def test_a_missing_pong_closes_the_socket_and_reconnects():
     assert closes[0]["code"] == 1001  # the client closed the silent socket itself, then reconnected
 
 
+def _heartbeats_running() -> list:
+    return [t for t in asyncio.all_tasks() if not t.done() and getattr(t.get_coro(), "__name__", "") == "_heartbeat"]
+
+
+def test_a_pong_behind_a_long_snapshot_batch_keeps_the_socket():
+    # The server answers one message at a time and finishes the whole subscribe (here: snapshots for longer than
+    # 2 x heartbeat_timeout_s) before it reads the heartbeat ping. Frames keep arriving, so the socket stays open.
+    timeout, batch_s, heartbeat_s = 0.3, 1.0, 0.05
+    sessions: list[int] = []
+    sent: list[str] = []
+    marks: dict[str, float] = {}
+    pinged: list[str] = []
+
+    async def handler(ws):
+        sessions.append(1)
+        await send(ws, hello("b1", 100))
+        body = await recv(ws)
+        await send(ws, subscribed(body["id"], snapshot=True, active={"metar": {"stations": "us", "count": 1}}))
+        started = time.monotonic()
+        while time.monotonic() - started < batch_s:
+            icao = f"K{len(sent):03d}"
+            sent.append(icao)
+            await send(ws, {"type": "snapshot", "id": body["id"], "product": "metar", "station": icao,
+                            "seq": 10 + len(sent), "data": metar(icao)})
+            await asyncio.sleep(0.02)
+        marks["batch"] = time.monotonic() - started
+        await send(ws, {"type": "snapshot_end", "id": body["id"], "count": len(sent), "reason": "requested"})
+        ping = await recv(ws)  # read only now: the heartbeat ping waited behind the whole subscribe
+        pinged.append(ping["id"])
+        await send(ws, {"type": "pong", "id": ping["id"]})
+        await send(ws, event("metar", "KNYC", 101, metar()))
+        async for text in ws:
+            body = json.loads(text)
+            if body["op"] == "ping":
+                await send(ws, {"type": "pong", "id": body["id"]})
+
+    snapshots: list[dict] = []
+    events: list[dict] = []
+
+    def frame_seen(frame: dict) -> None:
+        if frame["type"] == "pong":
+            marks.setdefault("pong", time.monotonic())
+
+    async def go():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            client = MobsClient("us", "metar", token=TOKEN, url=url(server.sockets[0].getsockname()[1]),
+                                heartbeat_s=heartbeat_s, heartbeat_timeout_s=timeout, on_snapshot=snapshots.append,
+                                on_event=events.append, on_frame=frame_seen,
+                                on_hello=lambda frame: marks.setdefault("hello", time.monotonic()))
+            client._backoff = 0.02
+            task = asyncio.create_task(client.run_forever())
+            await until(lambda: events)
+            client.stop()
+            await asyncio.wait_for(task, 5)
+            assert not _heartbeats_running() and client._pongs == {}  # nothing left behind
+            return client
+
+    client = asyncio.run(go())
+    assert marks["batch"] > heartbeat_s + 2 * timeout  # longer than the old limit (two heartbeat_timeout_s windows)
+    assert marks["pong"] - marks["hello"] > heartbeat_s + 2 * timeout  # the pong came after the whole batch
+    assert pinged == ["hb-1"] and len(sessions) == 1 and client.heartbeat_failures == 0
+    assert len(snapshots) == len(sent) and client.cursor == ("b1", 101)  # the subscribe completed, then live events
+
+
+async def _black_hole_proxy(target_port: int):
+    """A loopback TCP proxy. Adding a connection's index to ``frozen`` turns it half-open: nothing more is forwarded
+    either way and nothing is closed."""
+    frozen: set[int] = set()
+    writers: list[asyncio.StreamWriter] = []
+    opened = [0]
+
+    async def pipe(index: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                if index not in frozen:
+                    writer.write(data)
+                    await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            if index not in frozen:
+                writer.close()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        index = opened[0]
+        opened[0] += 1
+        up_reader, up_writer = await asyncio.open_connection("127.0.0.1", target_port)
+        writers.extend([writer, up_writer])
+        await asyncio.gather(pipe(index, reader, up_writer), pipe(index, up_reader, writer))
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    return server, server.sockets[0].getsockname()[1], frozen, writers
+
+
+def test_a_half_open_socket_is_closed_by_the_heartbeat_and_the_client_resumes(monkeypatch):
+    monkeypatch.setattr(v2mod, "CLOSE_TIMEOUT_S", 0.2)  # the close handshake never completes through the black hole
+    sessions: list[list[dict]] = []
+
+    async def handler(ws):
+        mine: list[dict] = []
+        sessions.append(mine)
+        await send(ws, hello("b1", 100))
+        try:
+            async for text in ws:
+                body = json.loads(text)
+                mine.append(body)
+                if body["op"] == "subscribe":
+                    await send(ws, subscribed(body["id"], active={"metar": {"stations": "us", "count": 1}}))
+                    if len(sessions) == 1:
+                        await send(ws, event("metar", "KNYC", 101, metar()))
+                elif body["op"] == "ping":
+                    await send(ws, {"type": "pong", "id": body["id"]})
+        except ConnectionClosed:  # the frozen connection, torn down at the end of the test
+            pass
+
+    events: list[dict] = []
+    closes: list[dict] = []
+
+    async def go():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            proxy, port, frozen, writers = await _black_hole_proxy(server.sockets[0].getsockname()[1])
+            try:
+                client = MobsClient("us", "metar", token=TOKEN, url=url(port), snapshot=False, heartbeat_s=0.1,
+                                    heartbeat_timeout_s=0.2, on_event=events.append, on_close=closes.append)
+                client._backoff = 0.02
+                task = asyncio.create_task(client.run_forever())
+                await until(lambda: events and any(b["op"] == "ping" for b in sessions[0]))
+                frozen.add(0)  # the first connection goes half-open: no frames, no close, no error
+                await until(lambda: len(sessions) == 2 and sum(b["op"] == "ping" for b in sessions[1]) >= 2)
+                client.stop()
+                await asyncio.wait_for(task, 5)
+                assert not _heartbeats_running() and client._pongs == {}
+                return client
+            finally:
+                for writer in writers:
+                    writer.transport.abort()
+                proxy.close()
+
+    client = asyncio.run(go())
+    assert client.heartbeat_failures == 1 and closes[0]["code"] in (1001, 1006)
+    assert sessions[1][0]["op"] == "subscribe" and sessions[1][0]["since_seq"] == 101  # reconnected and resumed
+    assert [e["seq"] for e in events] == [101]
+
+
+def test_an_error_frame_with_the_heartbeat_id_counts_as_an_answer():
+    sessions: list[int] = []
+    pings: list[str] = []
+
+    async def handler(ws):
+        sessions.append(1)
+        await send(ws, hello())
+        async for text in ws:
+            body = json.loads(text)
+            if body["op"] == "subscribe":
+                await send(ws, subscribed(body["id"], active={"metar": {"stations": "us", "count": 1}}))
+            elif body["op"] == "ping":  # a server that answers the ping with an error frame, never a pong
+                pings.append(body["id"])
+                await send(ws, {"type": "error", "id": body["id"], "code": "bad_request", "message": "no pings here"})
+
+    errors: list[dict] = []
+
+    async def go():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            client = MobsClient("us", "metar", token=TOKEN, url=url(server.sockets[0].getsockname()[1]), snapshot=False,
+                                heartbeat_s=0.05, heartbeat_timeout_s=0.15, on_error=errors.append)
+            client._backoff = 0.02
+            task = asyncio.create_task(client.run_forever())
+            await until(lambda: len(pings) >= 8)  # well past 2 x heartbeat_timeout_s after the first ping
+            client.stop()
+            await asyncio.wait_for(task, 5)
+            assert not _heartbeats_running() and client._pongs == {}
+            return client
+
+    client = asyncio.run(go())
+    assert len(sessions) == 1 and client.heartbeat_failures == 0
+    assert pings[:3] == ["hb-1", "hb-2", "hb-3"] and errors[0]["id"] == "hb-1"  # still reported as an error frame
+    assert client.last_error["code"] == "bad_request"
+
+
 # ---- refusals and close codes ----------------------------------------------------------------------------------
 
 
@@ -558,8 +741,13 @@ def test_permanent_refusals_stop_after_one_attempt(status, body):
 
     client, error, hits = asyncio.run(go())
     assert len(hits) == 1 and error.status == status and client.last_refusal["status"] == status
-    if isinstance(body, dict):
+    if body is SANDBOX_BODY:  # the library names the v1 client itself, then quotes the server
+        assert error.code == body["error"] and error.message == str(error)
+        assert "MetarClient" in str(error) and "--v1" in str(error) and body["message"] in str(error)
+        assert error.body["message"] == body["message"]  # the server's text, as sent
+    elif isinstance(body, dict):
         assert error.code == body["error"] and error.message == body["message"]
+        assert "MetarClient" not in str(error) and "--v1" not in str(error)  # Trial, plan_required ...: no v1 advice
     else:
         assert error.code == "http_404" and "MetarClient" in error.message
     if body is SANDBOX_BODY:
@@ -613,8 +801,52 @@ def test_4403_after_a_plan_error_frame_stops(caplog):
     error = asyncio.run(go())
     assert len(sessions) == 1 and error.close_code == 4403 and error.code == "websocket_not_in_plan"
     assert error.plan == "trial" and error.upgrade_url == "https://mobs.ws/pricing" and not error.is_legacy_key
+    assert error.message == "Trial uses the snapshot files."
+    assert "MetarClient" not in str(error) and "--v1" not in str(error)  # Trial is never pointed at the v1 client
     assert TOKEN not in caplog.text  # DEBUG logs (including the websockets handshake lines) never show the key
     assert "Authorization" not in caplog.text or "Bearer [redacted]" in caplog.text
+
+
+def test_4403_after_a_sandbox_error_frame_names_the_v1_client():
+    # The server's grant re-read: a key that became a grandfathered Sandbox key gets the handshake body as an
+    # error frame (no id), then 4403.
+    sandbox_frame = {"type": "error", "code": "websocket_not_in_plan", "message": SANDBOX_BODY["message"],
+                     "plan": "sandbox", "legacy_ws": "/v1/ws/metar"}
+
+    async def handler(ws):
+        await send(ws, hello())
+        await recv(ws)
+        await send(ws, sandbox_frame)
+        await ws.close(4403, "plan does not include the WebSocket")
+
+    async def go():
+        async with serve(handler, "127.0.0.1", 0) as server:
+            client = MobsClient("us", "metar", token=TOKEN, url=url(server.sockets[0].getsockname()[1]))
+            with pytest.raises(MobsRefusedError) as info:
+                await asyncio.wait_for(client.run_forever(), 5)
+            return info.value
+
+    error = asyncio.run(go())
+    assert error.close_code == 4403 and error.code == "websocket_not_in_plan" and error.is_legacy_key
+    assert "MetarClient" in str(error) and "--v1" in str(error) and SANDBOX_BODY["message"] in str(error)
+    assert error.legacy_ws == "/v1/ws/metar" and error.body["message"] == SANDBOX_BODY["message"]
+
+
+def test_the_4403_branch_names_the_v1_client_only_for_a_sandbox_frame():
+    client = MobsClient(token=TOKEN, url=url(1))
+
+    def ended(frame):
+        out = v2mod._Outcome()
+        out.close_code, out.close_reason, out.access_error = 4403, "plan does not include the WebSocket", frame
+        return client._next_step(out)
+
+    sandbox = ended({"type": "error", "code": "websocket_not_in_plan", "plan": "sandbox", "message": "m"})
+    assert sandbox.is_legacy_key and "MetarClient" in str(sandbox) and "--v1" in str(sandbox)
+    for body in (TRIAL_BODY, PLAN_REQUIRED_BODY):
+        frame = {"type": "error", "code": body["error"], **{k: v for k, v in body.items() if k != "error"}}
+        error = ended(frame)
+        assert error.message == body["message"] and not error.is_legacy_key
+        assert "MetarClient" not in str(error) and "--v1" not in str(error)
 
 
 def test_4429_waits_for_the_cooldown(monkeypatch):

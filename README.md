@@ -55,9 +55,9 @@ mobs-ws --stations KSEA,KNYC --products metar     # JSON lines on stdout
 
 `MetarClient` keeps working unchanged, and grandfathered Sandbox keys can only use `/v1/ws/metar`: on `/v2/ws` they
 are refused with `403 websocket_not_in_plan` and a body that names `legacy_ws: "/v1/ws/metar"`
-(`MobsRefusedError.is_legacy_key`). The SDK never switches sockets on its own. `/v1/ws/metar` and `/v2/ws` share one
-connection pool per account, so close the v1 socket before you open v2. The command line keeps the legacy client
-behind a flag: `mobs-ws --v1 --airports KNYC,KLGA`.
+(`MobsRefusedError.is_legacy_key`; its message names `MetarClient`). The SDK never switches sockets on its own.
+`/v1/ws/metar` and `/v2/ws` share one connection pool per account, so close the v1 socket before you open v2. The
+command line keeps the legacy client behind a flag: `mobs-ws --v1 --airports KNYC,KLGA`.
 
 ## Raw WebSocket (Node and the browser)
 

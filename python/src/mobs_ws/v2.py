@@ -6,7 +6,8 @@ stations, products or rules, keeps the subscription across reconnects, resumes f
 application heartbeat (``{"op":"ping"}``) while connected.
 
 The legacy ``/v1/ws/metar`` socket is ``mobs_ws.MetarClient``. This module never opens it: a key that can only
-use the legacy socket gets a ``MobsRefusedError`` whose ``is_legacy_key`` is true, and the caller decides.
+use the legacy socket gets a ``MobsRefusedError`` whose ``is_legacy_key`` is true and whose message names
+``MetarClient`` (``mobs-ws --v1``), and the caller decides.
 """
 
 from __future__ import annotations
@@ -68,7 +69,7 @@ STATION_GROUPS = ("us", "all")
 MAX_RULES_PER_MESSAGE = 32
 MAX_STATIONS_PER_MESSAGE = 200
 HEARTBEAT_S = 20.0  # application ping ({"op":"ping"}) every 20 s while connected
-HEARTBEAT_TIMEOUT_S = 15.0  # no pong in 15 s (30 s while other frames are still arriving) closes and reconnects
+HEARTBEAT_TIMEOUT_S = 15.0  # no pong and no frame at all for 15 s closes and reconnects (frames still arriving: wait)
 V2_BACKOFF_START_S = 1.0
 V2_BACKOFF_CAP_S = 60.0
 HEALTHY_OPEN_S = 10.0  # a socket that stayed up this long after hello resets the backoff
@@ -103,7 +104,9 @@ class MobsRefusedError(Exception):
     ``status`` is the HTTP status of a refused handshake (401, 403, 404, 410, 422 ...), ``close_code`` the close
     code of a socket the server ended (``4403``). ``code`` is the server's error code (``unauthorized``,
     ``websocket_not_in_plan``, ``plan_required``, ``access_expired``, ``access_pending``, ``key_limit``,
-    ``forbidden`` ...), ``body`` the refusal body (or the ``error`` frame sent before ``4403``)."""
+    ``forbidden`` ...), ``body`` the refusal body (or the ``error`` frame sent before ``4403``). ``message`` is the
+    server's text, except for a grandfathered Sandbox key (``is_legacy_key``): then it names ``MetarClient`` and
+    ``mobs-ws --v1`` first and quotes the server's text after (``body["message"]`` keeps it as sent)."""
 
     def __init__(self, message: str, *, status: int | None = None, close_code: int | None = None,
                  code: str | None = None, body: dict | None = None, retry_after_s: float | None = None) -> None:
@@ -168,12 +171,27 @@ def is_legacy_refusal(value: Any) -> bool:
     return code == "websocket_not_in_plan" and body.get("plan") == "sandbox"
 
 
+LEGACY_KEY_ADVICE = "Use mobs_ws.MetarClient (command line: mobs-ws --v1)."
+
+
+def _legacy_key_message(body: dict, server_message: Any) -> str:
+    """The ``MobsRefusedError`` text for a grandfathered Sandbox key: it names the v1 client, then quotes the
+    server's own text (also kept in ``body["message"]``)."""
+    path = body.get("legacy_ws") if isinstance(body.get("legacy_ws"), str) else LEGACY_WS_PATH
+    text = f"This is a grandfathered Sandbox key: it only has the legacy WebSocket at {path}. {LEGACY_KEY_ADVICE}"
+    if isinstance(server_message, str) and server_message.strip():
+        text += f" Server: {server_message.strip()}"
+    return text
+
+
 def _refusal_error(refusal: dict) -> MobsRefusedError:
     status = refusal.get("status")
     body = refusal.get("body") or {}
     code = refusal.get("code") or (f"http_{status}" if status else None)
     message = refusal.get("message")
-    if status == 404 and not message:
+    if is_legacy_refusal(body):
+        message = _legacy_key_message(body, message)
+    elif status == 404 and not message:
         message = ("this server has no /v2/ws (404). A key that only has the legacy socket uses MetarClient "
                    "(mobs-ws --v1)")
     elif status == 410 and not message:
@@ -356,6 +374,8 @@ class _Socket:
         self.wake = asyncio.Event()
         self.access_error: dict | None = None
         self.heartbeat_failed = False
+        self.heartbeat_id: str | None = None  # the heartbeat ping waiting for its answer on this socket
+        self.last_frame_at = time.monotonic()  # when this socket last received a frame (any frame)
 
 
 class _Outcome:
@@ -505,7 +525,6 @@ class MobsClient:
         self._restore_plan: tuple[list[dict], list[dict]] | None = None
         self._pongs: dict[Any, asyncio.Future] = {}
         self._budget = _Budget(MESSAGES_PER_MIN - 20)
-        self._last_frame_at = 0.0
 
         if first:
             for op in self._build_ops("subscribe", stations, products, rules, snapshot=snapshot, op_id=None):
@@ -693,6 +712,8 @@ class MobsClient:
                 body["error"] = body["code"]
             message = frame.get("message") or (f"access ended (4403 {outcome.close_reason})" if outcome.close_reason
                                                else "access ended (4403)")
+            if is_legacy_refusal(body):  # the plan became a grandfathered Sandbox key while connected
+                message = _legacy_key_message(body, frame.get("message"))
             return MobsRefusedError(message, close_code=CLOSE_ACCESS_ENDED, code=frame.get("code") or "access_ended",
                                     body=body)
         if outcome.close_code == CLOSE_RATE_LIMITED:
@@ -716,7 +737,7 @@ class MobsClient:
                 async for text in ws:
                     if self._stop is not None and self._stop.is_set():
                         break
-                    self._last_frame_at = time.monotonic()
+                    sock.last_frame_at = time.monotonic()  # any frame shows the socket is alive (the heartbeat)
                     frame = _decode(text)
                     if frame is None:
                         continue
@@ -812,6 +833,14 @@ class MobsClient:
                 await self._send(ws, body)
 
     async def _heartbeat(self, ws: Any, sock: _Socket) -> None:
+        """Send ``{"op":"ping"}`` every ``heartbeat_s`` and close the socket (1001) once it has gone silent.
+
+        The server answers one client message at a time and finishes a whole subscribe (replay and snapshots
+        included) before it reads the next, so on a slow link a ``pong`` can wait behind a long run of frames. The
+        socket therefore counts as alive while any frame arrived within the last ``heartbeat_timeout_s``, and the
+        wait for the ``pong`` keeps extending while frames keep arriving. An ``error`` frame with the ping's ``id``
+        answers it too. A socket with no frame at all for ``heartbeat_timeout_s`` (dead or half-open) is closed and
+        the client reconnects. One heartbeat ping is outstanding at a time."""
         n = 0
         loop = asyncio.get_running_loop()
         while True:
@@ -820,27 +849,37 @@ class MobsClient:
             ping_id = f"hb-{n}"
             waiter = loop.create_future()
             self._pongs[ping_id] = waiter
-            sent = time.monotonic()
-            await self._send(ws, {"op": "ping", "id": ping_id})
+            sock.heartbeat_id = ping_id
             try:
-                await asyncio.wait_for(asyncio.shield(waiter), self.heartbeat_timeout_s)
-            except asyncio.TimeoutError:
-                answered = False
-                if self._last_frame_at > sent:  # frames are still arriving (a large snapshot ahead of the pong)
-                    try:
-                        await asyncio.wait_for(asyncio.shield(waiter), self.heartbeat_timeout_s)
-                        answered = True
-                    except asyncio.TimeoutError:
-                        pass
-                if not answered:
+                await self._send(ws, {"op": "ping", "id": ping_id})
+                if not await self._heartbeat_answered(waiter, sock):
                     self.heartbeat_failures += 1
                     sock.heartbeat_failed = True
-                    log.warning("mobs_ws: no pong in time; reconnecting")
-                    self._pongs.pop(ping_id, None)
+                    log.warning("mobs_ws: no pong and no frame for %.1f s; reconnecting", self.heartbeat_timeout_s)
                     await ws.close(code=1001, reason="pong timeout")
                     return
             finally:
+                sock.heartbeat_id = None
                 self._pongs.pop(ping_id, None)
+
+    async def _heartbeat_answered(self, waiter: asyncio.Future, sock: _Socket) -> bool:
+        """True once the heartbeat ping is answered; False when the socket received no frame for
+        ``heartbeat_timeout_s`` (counted from the newest frame, and never less than that after the ping)."""
+        timeout = self.heartbeat_timeout_s
+        deadline = time.monotonic() + timeout
+        while not waiter.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                last = sock.last_frame_at
+                if time.monotonic() - last >= timeout:
+                    return False  # silent: no pong and no other frame
+                deadline = last + timeout  # frames are still arriving (replay or snapshots ahead of the pong)
+                continue
+            try:
+                await asyncio.wait_for(asyncio.shield(waiter), remaining)
+            except asyncio.TimeoutError:
+                pass
+        return True
 
     # ------------------------------------------------------------ frames
 
@@ -959,6 +998,11 @@ class MobsClient:
             await self._call(self.on_frame, frame)
             await self._call(self.on_notice, frame)
         elif kind == "error":
+            beat = sock.heartbeat_id
+            if beat is not None and frame.get("id") == beat:  # the server answered the heartbeat ping (with an error)
+                waiter = self._pongs.get(beat)
+                if waiter is not None and not waiter.done():
+                    waiter.set_result(frame)
             await self._on_error(frame, sock)
             await self._call(self.on_frame, frame)
             await self._call(self.on_error, frame)

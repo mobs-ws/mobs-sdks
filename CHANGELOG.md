@@ -19,15 +19,18 @@ command line does.
   subscribe, waits for its answer, then sends the rest (including requests the old socket never answered). `full`,
   `partial` and `none` replays and `replay_truncated` with its fallback snapshots are handled; a replayed event the
   client already has is skipped. `resume_from=(boot_id, seq)` resumes across process restarts.
-- **Heartbeat:** the client sends an application heartbeat (`{"op":"ping"}`) every 20 seconds and reconnects when no
-  `pong` comes back. `await client.ping()` measures a round trip.
+- **Heartbeat:** the client sends an application heartbeat (`{"op":"ping"}`) every 20 seconds and reconnects when the
+  socket goes silent: no `pong` and no other frame for 15 seconds. A `pong` that comes after a long replay or many
+  snapshots is waited for while those frames keep arriving, and an `error` frame with the ping's `id` also counts
+  as an answer. `await client.ping()` measures a round trip.
 - **Reconnects and refusals:** backoff 1, 2, 4 ... seconds with jitter, capped at 60; `Retry-After` is honored on
   `429` and `503`, and a `4429` close waits at least 15 seconds. `run_forever` raises `MobsRefusedError` and does not
   retry on `401`, any `403` (`websocket_not_in_plan`, `plan_required`, `access_expired`, `access_pending`,
   `key_limit`, `forbidden`), `410`, `422`, a `4403` close, or a `404` from a server that never sent `hello` (no
   `/v2/ws` there). A grandfathered Sandbox key is refused with the same `websocket_not_in_plan` code as Trial, but its
   body carries `legacy_ws: "/v1/ws/metar"`: `MobsRefusedError.is_legacy_key` and `is_legacy_refusal()` tell them
-  apart. There is no automatic fallback to `/v1/ws/metar`, and the SDK never holds both sockets.
+  apart, and the error's message names `MetarClient` (`mobs-ws --v1`) before the server's text (handshake refusal
+  or `4403` close). There is no automatic fallback to `/v1/ws/metar`, and the SDK never holds both sockets.
 - **The key:** sent only in the `Authorization: Bearer` header. `MobsClient` gives `websockets` its own logger
   (`mobs_ws.wire`) with a filter that removes the header value from DEBUG handshake logs.
 - **New: `MobsREST`** (`mobs_ws.rest`): the snapshot files (`/v1/snapshots/observations.json`,

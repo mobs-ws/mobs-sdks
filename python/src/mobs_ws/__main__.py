@@ -86,7 +86,8 @@ def _run_v2(args: argparse.Namespace, token: str) -> None:
         where = f"HTTP {exc.status}" if exc.status else f"close {exc.close_code}"
         message = f"refused ({where} {exc.code or ''}): {exc.message}".replace("  ", " ")
         if exc.is_legacy_key:
-            message += "\n" + LEGACY_HINT
+            if "--v1" not in exc.message:  # MobsClient's own Sandbox message already names --v1 and MetarClient
+                message += "\n" + LEGACY_HINT
         elif exc.upgrade_url:
             message += f"\nPlans: {exc.upgrade_url}"
         sys.exit(message)

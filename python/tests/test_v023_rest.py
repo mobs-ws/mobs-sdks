@@ -13,6 +13,7 @@ import pytest
 import mobs_ws
 from mobs_ws import MobsHTTPError, MobsREST, PlanError, RateLimitedError, RetiredError, http_error
 from mobs_ws import __main__ as cli
+from mobs_ws import v2 as v2mod
 
 TOKEN = "local-test-token"
 LINES = [  # a history day file: arrival order, seq not sorted (two boots), the v2 event envelope plus boot_id
@@ -274,8 +275,68 @@ def test_the_command_uses_v2_and_points_a_legacy_key_at_v1(monkeypatch):
     finally:
         srv.close()
     message = str(info.value.code)
-    assert "websocket_not_in_plan" in message and "--v1" in message and TOKEN not in message
+    assert "websocket_not_in_plan" in message and TOKEN not in message
+    assert message.count("MetarClient") == 1 and message.count("--v1") == 1  # the pointer is printed once
+    assert sandbox["message"] in message  # the server's own text is kept
     assert srv.seen[0]["path"] == "/v2/ws" and srv.seen[0]["headers"]["Authorization"] == f"Bearer {TOKEN}"
+
+
+@pytest.mark.parametrize("body", [
+    {"error": "websocket_not_in_plan",
+     "message": "Trial uses the snapshot files. Poll GET /v1/snapshots/observations.json or GET "
+                "/v1/snapshots/forecasts.json with your API key, or upgrade to Core for the WebSocket.",
+     "plan": "trial", "snapshots": ["/v1/snapshots/observations.json", "/v1/snapshots/forecasts.json"],
+     "history": "/v1/history", "upgrade_url": "https://mobs.ws/pricing"},
+    {"error": "plan_required", "message": "Start Trial, Core or Core+ at /pricing.", "plan": "none",
+     "upgrade_url": "https://mobs.ws/pricing"},
+])
+def test_the_command_never_points_trial_or_no_plan_at_v1(monkeypatch, body):
+    srv = Server({"/v2/ws": lambda h: (403, {}, body)})
+    monkeypatch.setenv("MOBS_TOKEN", TOKEN)
+    monkeypatch.delenv("MOBS_V2_URL", raising=False)
+    try:
+        with pytest.raises(SystemExit) as info:
+            cli.main(["--url", srv.url.replace("http", "ws") + "/v2/ws", "--stations", "KNYC"])
+    finally:
+        srv.close()
+    message = str(info.value.code)
+    assert body["error"] in message and body["message"] in message and "Plans: https://mobs.ws/pricing" in message
+    assert "MetarClient" not in message and "--v1" not in message
+
+
+SANDBOX_FRAME = {"type": "error", "code": "websocket_not_in_plan", "message": "This key uses the legacy WebSocket at "
+                 "/v1/ws/metar.", "plan": "sandbox", "legacy_ws": "/v1/ws/metar"}
+
+
+def _sandbox_4403():
+    out = v2mod._Outcome()
+    out.close_code, out.access_error = 4403, SANDBOX_FRAME
+    return v2mod.MobsClient(token=TOKEN, url="ws://127.0.0.1:1/v2/ws")._next_step(out)
+
+
+@pytest.mark.parametrize("make_error", [
+    _sandbox_4403,  # the plan became Sandbox while connected: error frame, then 4403
+    # a MobsRefusedError built elsewhere with the server's text only: the command line adds the pointer itself
+    lambda: mobs_ws.MobsRefusedError(SANDBOX_FRAME["message"], status=403, code="websocket_not_in_plan",
+                                     body={"error": "websocket_not_in_plan", **SANDBOX_FRAME}),
+])
+def test_the_command_prints_the_v1_pointer_once_for_any_sandbox_refusal(monkeypatch, make_error):
+    error = make_error()
+    assert error.is_legacy_key
+
+    class FakeV2:
+        def __init__(self, *_a, **_k):
+            self.on_hello = None
+
+        async def run_forever(self):
+            raise error
+
+    monkeypatch.setattr(cli, "MobsClient", FakeV2)
+    monkeypatch.setenv("MOBS_TOKEN", TOKEN)
+    with pytest.raises(SystemExit) as info:
+        cli.main(["--stations", "KNYC"])
+    message = str(info.value.code)
+    assert message.count("MetarClient") == 1 and message.count("--v1") == 1 and SANDBOX_FRAME["message"] in message
 
 
 def test_the_command_runs_the_legacy_client_only_with_v1(monkeypatch):
