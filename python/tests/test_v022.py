@@ -16,7 +16,7 @@ HRRR_DAY = {"date": "2026-12-13", "basis": "local", "tmax_c": "8.4", "tmax_f": "
 
 
 def test_version():
-    assert mobs_ws.__version__ == "0.22.0"
+    assert mobs_ws.__version__ == "0.23.0"
 
 
 def test_hrrr_day_fields_round_trip_and_other_models_keep_their_shape():

@@ -1,4 +1,9 @@
-"""Official client for MOBS /v1/ws/metar (protocol 4).
+"""Legacy client for MOBS /v1/ws/metar (protocol 4): ``MetarClient``.
+
+From 0.23.0 the default client is ``mobs_ws.MobsClient`` (``/v2/ws``, module ``mobs_ws.v2``); this module keeps the
+legacy socket working unchanged for existing integrations and grandfathered Sandbox keys, which only have
+``/v1/ws/metar``. ``/v1/ws/metar`` and ``/v2/ws`` share one connection pool per account: never run both for the
+same account at once.
 
 Promoted from examples/ws_client.py. Uses the ``websockets`` package
 only. HTTP backfill uses urllib from the standard library.
@@ -397,7 +402,7 @@ class DatisRecord:
     ``/v1/status`` end in ``Z``): ``issued_at`` is the broadcast's HHMMZ as
     ``YYYY-MM-DDTHH:MM:00+00:00`` (no milliseconds); ``arrived_at`` and ``source_time``
     carry milliseconds (``YYYY-MM-DDTHH:MM:SS.mmm+00:00``). ``datis_time`` is SWIM's
-    ``DATISTime`` (ddhhmm) as sent, None from atis.info. Measure latency as
+    ``DATISTime`` (ddhhmm) as sent, None when the source has no DATISTime. Measure latency as
     ``arrived_at`` minus ``source_time``, never from ``issued_at``.
 
     ``amended`` (0.18.1, server v0.46.0+): True when the letter changed under the same
@@ -1028,7 +1033,10 @@ def forecast_runs(url: str, token: str | None = None) -> dict:
 
 
 class MobsHTTPError(Exception):
-    """A non-200 REST answer. ``status``, ``code`` (the body's ``error``) and ``body``."""
+    """A non-200 REST answer. ``status``, ``code`` (the body's ``error``) and ``body``. ``retry_after_s`` is set by
+    the 0.23.0 ``MobsREST`` helpers (``Retry-After``, else the body's ``retry_after_s``), else None."""
+
+    retry_after_s: float | None = None
 
     def __init__(self, status: int, body: dict) -> None:
         self.status = status

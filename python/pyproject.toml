@@ -1,7 +1,7 @@
 [project]
 name = "mobs-ws"
-version = "0.22.0"
-description = "Official client for the MOBS /v1/ws/metar WebSocket (protocol 4)."
+version = "0.23.0"
+description = "Official client for the MOBS /v2/ws WebSocket, snapshot and history files and REST API (legacy /v1/ws/metar included)."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -10,7 +10,7 @@ authors = [{name = "MOBS", email = "admin@mobs.ws"}]
 dependencies = [
     "websockets>=17.3",
 ]
-keywords = ["mobs", "metar", "websocket"]
+keywords = ["mobs", "metar", "websocket", "weather"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
