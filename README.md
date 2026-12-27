@@ -1,27 +1,20 @@
 # MOBS client SDK
 
-Official Python client for the MOBS `/v1/ws/metar` WebSocket.
+Official Python client for MOBS: the `/v2/ws` WebSocket, the snapshot and history files and the REST API, plus the
+legacy `/v1/ws/metar` socket for existing integrations.
 Full documentation: https://docs.mobs.ws/websocket
 
 | Language | Package | Install | Source |
 | --- | --- | --- | --- |
 | Python 3.11+ | [`mobs-ws`](https://pypi.org/project/mobs-ws/) | `pip install mobs-ws` | [`python/`](python/) |
 
-The client speaks **protocol 4** (snapshot, resume, `awc_confirmed`,
-`station_late` / `station_recovered`, change-only `filter`, parsed `delta`,
-the `usage` frame, US `state` / `bbox` region grants, `polymarket_com` /
-`polymarket_us` platform grants, and — from 0.19.0 — named channels
-`mobs.{metar|hf|datis}.{icao|polymarket|polymarket-us}` and the
-single-station REST helpers; from 0.20.0 also `mobs.cli.*`, the kalshi
-platform channels, HF frames, the opt-in trader fields and Direct feeds
-(experimental)). A grant counts as one subscription; a
-socket may hold at most 10. Snapshot frames are marked `cached`. On
-reconnect, held channels are restored in the first subscribe, along
-with `since_seq` / `boot_id`. The first state, first bounding box, and
-first platform are resumed so their stations can be replayed; any extra
-grants of the same kind are restored by snapshot, not replay. Unknown
-frame types are ignored, so newer servers stay compatible. Your API key
-is never embedded: pass it in or set `MOBS_TOKEN`.
+From 0.23.0 the default client is `MobsClient` (`wss://mobs.ws/v2/ws`, protocol 2): subscribe with stations
+(`"us"`, `"all"` or ICAO codes), products (`metar`, `hf`, `datis`, `cli`, `dsm`, `forecast`, `direct`) or rules;
+snapshots; events and notices; resume after a reconnect from the highest event `seq` (replay, or fallback snapshots);
+an application heartbeat; and reconnects with capped, jittered backoff that honors `Retry-After`. Refusals that
+retrying cannot fix (a bad key, a plan without the WebSocket, access ended) stop it with `MobsRefusedError`.
+`MobsREST` reads the snapshot files, the history files and the REST routes. `MetarClient`, the `/v1/ws/metar`
+client, is unchanged. Your API key is never embedded: pass it in or set `MOBS_TOKEN`.
 
 The SDK is Python only. There is no JavaScript package: the npm package was removed.
 For JavaScript, use the WebSocket API directly (examples below, and
@@ -29,61 +22,69 @@ https://docs.mobs.ws/websocket).
 
 ## Python
 
-See [`python/README.md`](python/README.md). Named channels need `mobs-ws` 0.19.0
-and server v0.79.0+.
+See [`python/README.md`](python/README.md), including the migration guide from `MetarClient`.
 
 ```bash
-pip install "mobs-ws>=0.19.0"
-export MOBS_TOKEN=$MOBS_TOKEN
+pip install "mobs-ws>=0.23.0"
+export MOBS_TOKEN=YOUR_API_KEY
 ```
 
 ```python
 import asyncio
-import os
 
-from mobs_ws import MetarClient
+from mobs_ws import MobsClient
+
 
 async def main():
-    client = MetarClient(
-        [],
-        token=os.environ["MOBS_TOKEN"],
-        snapshot=True,
-        resume=True,
-        on_record=lambda rec: print(rec["icao"], rec["raw_metar"]),
+    client = MobsClient(
+        stations=["KSEA", "KNYC"],
+        products=["metar"],
+        on_event=lambda frame: print(frame["station"], frame["data"]["raw_metar"]),
     )
-    await client.subscribe_channels(["mobs.metar.ksea"])
     await client.run_forever()
+
 
 asyncio.run(main())
 ```
 
+```bash
+mobs-ws --stations KSEA,KNYC --products metar     # JSON lines on stdout
+```
+
+### Existing `/v1/ws/metar` users
+
+`MetarClient` keeps working unchanged, and grandfathered Sandbox keys can only use `/v1/ws/metar`: on `/v2/ws` they
+are refused with `403 websocket_not_in_plan` and a body that names `legacy_ws: "/v1/ws/metar"`
+(`MobsRefusedError.is_legacy_key`; its message names `MetarClient`). The SDK never switches sockets on its own.
+`/v1/ws/metar` and `/v2/ws` share one connection pool per account, so close the v1 socket before you open v2. The
+command line keeps the legacy client behind a flag: `mobs-ws --v1 --airports KNYC,KLGA`.
+
 ## Raw WebSocket (Node and the browser)
 
-Channels go in a `subscribe` message after the socket opens. They are not
-accepted in the handshake query. Non-browser clients send the API key in
-the `Authorization: Bearer` header. Browsers cannot set WebSocket headers,
-so they use `?token=` — that query parameter is for browsers only.
+Subscriptions go in a `subscribe` message after `hello`. Non-browser clients send the API key in the
+`Authorization: Bearer` header. Browsers cannot set WebSocket headers, so they use `?token=`; that query parameter
+is for browsers only. Send `{"op":"ping"}` periodically (for example every 20 seconds) as an application heartbeat.
 
 ### Node 22+ (global `WebSocket`)
 
 ```javascript
 const key = process.env.MOBS_API_KEY;
-const ws = new WebSocket("wss://mobs.ws/v1/ws/metar", {
+const ws = new WebSocket("wss://mobs.ws/v2/ws", {
   headers: { Authorization: `Bearer ${key}` },
-});
-
-ws.addEventListener("open", () => {
-  ws.send(JSON.stringify({ action: "subscribe", channels: ["mobs.metar.ksea"] }));
 });
 
 ws.addEventListener("message", (event) => {
   const frame = JSON.parse(event.data);
-  if (frame.type === "new_metar_arrived") console.log(frame);
+  if (frame.type === "hello") {
+    ws.send(JSON.stringify({ op: "subscribe", id: 1, stations: ["KSEA"], products: ["metar"], snapshot: true }));
+  } else if (frame.type === "event" || frame.type === "snapshot") {
+    console.log(frame.product, frame.station, frame.data);
+  }
 });
 
 setInterval(() => {
   if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ action: "ping" }));
+    ws.send(JSON.stringify({ op: "ping" }));
   }
 }, 20_000);
 ```
@@ -95,21 +96,21 @@ The same header form works with the [`ws`](https://www.npmjs.com/package/ws) pac
 ```javascript
 // Browsers cannot set socket headers; use ?token= here only.
 const ws = new WebSocket(
-  `wss://mobs.ws/v1/ws/metar?token=${encodeURIComponent("YOUR_API_KEY")}`
+  `wss://mobs.ws/v2/ws?token=${encodeURIComponent("YOUR_API_KEY")}`
 );
-
-ws.addEventListener("open", () => {
-  ws.send(JSON.stringify({ action: "subscribe", channels: ["mobs.metar.ksea"] }));
-});
 
 ws.addEventListener("message", (event) => {
   const frame = JSON.parse(event.data);
-  if (frame.type === "new_metar_arrived") console.log(frame);
+  if (frame.type === "hello") {
+    ws.send(JSON.stringify({ op: "subscribe", id: 1, stations: ["KSEA"], products: ["metar"] }));
+  } else if (frame.type === "event") {
+    console.log(frame.product, frame.station, frame.data);
+  }
 });
 
 setInterval(() => {
   if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ action: "ping" }));
+    ws.send(JSON.stringify({ op: "ping" }));
   }
 }, 20_000);
 ```
@@ -118,7 +119,7 @@ setInterval(() => {
 
 The Python package is released from GitHub Actions with no stored registry
 tokens. After this branch is merged to `main`, push an annotated tag
-`python-vX.Y.Z` (for 0.20.0: `python-v0.20.0`). That runs
+`python-vX.Y.Z` (for 0.23.0: `python-v0.23.0`). That runs
 `.github/workflows/publish-python.yml` (PyPI Trusted Publishing). The tag
 version must match `python/pyproject.toml`, or the workflow stops before
 publishing.

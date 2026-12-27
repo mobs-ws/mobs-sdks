@@ -1,4 +1,9 @@
-"""Official client for MOBS /v1/ws/metar (protocol 4).
+"""Legacy client for MOBS /v1/ws/metar (protocol 4): ``MetarClient``.
+
+From 0.23.0 the default client is ``mobs_ws.MobsClient`` (``/v2/ws``, module ``mobs_ws.v2``); this module keeps the
+legacy socket working unchanged for existing integrations and grandfathered Sandbox keys, which only have
+``/v1/ws/metar``. ``/v1/ws/metar`` and ``/v2/ws`` share one connection pool per account: never run both for the
+same account at once.
 
 Promoted from examples/ws_client.py. Uses the ``websockets`` package
 only. HTTP backfill uses urllib from the standard library.
@@ -55,6 +60,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import random
 import re
@@ -69,6 +75,34 @@ from typing import Any
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+_BEARER = re.compile(r"(?i)\bbearer\s+\S+")
+_TOKEN_PARAM = re.compile(r"(?i)(token=)[^&#\s]+")
+
+
+def _redact_key(text: str) -> str:
+    """``text`` with an ``Authorization: Bearer`` value and any ``token=`` query value replaced by ``[redacted]``."""
+    return _TOKEN_PARAM.sub(r"\1[redacted]", _BEARER.sub("Bearer [redacted]", text))
+
+
+class _RedactKey(logging.Filter):
+    """``websockets`` logs the handshake request line and headers at DEBUG level: the ``Authorization`` value and a
+    ``token=`` in the URL never reach a log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001 - a record that cannot be formatted is left to the logging module
+            return True
+        clean = _redact_key(message)
+        if clean != message:
+            record.msg, record.args = clean, ()
+        return True
+
+
+# The websockets library's own messages for MetarClient and MobsClient sockets (DEBUG: the handshake), redacted.
+wire_log = logging.getLogger("mobs_ws.wire")
+wire_log.addFilter(_RedactKey())
 
 DEFAULT_URL = "wss://mobs.ws/v1/ws/metar"
 MAX_GRANTS = 10
@@ -397,7 +431,7 @@ class DatisRecord:
     ``/v1/status`` end in ``Z``): ``issued_at`` is the broadcast's HHMMZ as
     ``YYYY-MM-DDTHH:MM:00+00:00`` (no milliseconds); ``arrived_at`` and ``source_time``
     carry milliseconds (``YYYY-MM-DDTHH:MM:SS.mmm+00:00``). ``datis_time`` is SWIM's
-    ``DATISTime`` (ddhhmm) as sent, None from atis.info. Measure latency as
+    ``DATISTime`` (ddhhmm) as sent, None when the source has no DATISTime. Measure latency as
     ``arrived_at`` minus ``source_time``, never from ``issued_at``.
 
     ``amended`` (0.18.1, server v0.46.0+): True when the letter changed under the same
@@ -1028,7 +1062,10 @@ def forecast_runs(url: str, token: str | None = None) -> dict:
 
 
 class MobsHTTPError(Exception):
-    """A non-200 REST answer. ``status``, ``code`` (the body's ``error``) and ``body``."""
+    """A non-200 REST answer. ``status``, ``code`` (the body's ``error``) and ``body``. ``retry_after_s`` is set by
+    the 0.23.0 ``MobsREST`` helpers (``Retry-After``, else the body's ``retry_after_s``), else None."""
+
+    retry_after_s: float | None = None
 
     def __init__(self, status: int, body: dict) -> None:
         self.status = status
@@ -1932,7 +1969,7 @@ class MetarClient:
         ping_task: asyncio.Task | None = None
         self.last_refusal = None
         try:
-            async with connect(self.handshake_url(), additional_headers=headers) as ws:
+            async with connect(self.handshake_url(), additional_headers=headers, logger=wire_log) as ws:
                 opened = time.monotonic()
                 self._ws = ws
 
