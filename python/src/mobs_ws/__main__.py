@@ -11,7 +11,9 @@ import sys
 from mobs_ws.client import DEFAULT_URL, MetarClient, resolve_token
 from mobs_ws.v2 import DEFAULT_V2_URL, MobsClient, MobsRefusedError, normalize_products, normalize_stations
 
-LEGACY_HINT = "This key uses the legacy WebSocket at /v1/ws/metar: run mobs-ws --v1 (MetarClient in code)."
+LEGACY_HINT = ("This key uses the legacy WebSocket at /v1/ws/metar: run mobs-ws --v1 --airports <ICAO,...> "
+               "(MetarClient in code).")
+V2_ONLY_OPTIONS = ("--stations", "--products", "--rules", "--no-snapshot")
 
 
 def _print(frame: dict) -> None:
@@ -24,9 +26,9 @@ def _parser() -> argparse.ArgumentParser:
         prog="mobs-ws",
         description="MOBS official client: streams /v2/ws frames (events, snapshots, notices, errors) as JSON lines. "
                     "The key comes from MOBS_TOKEN.")
-    parser.add_argument("--stations", default="us",
+    parser.add_argument("--stations", default=None,  # None: not given (us); --v1 refuses it when given
                         help='"us", "all" or comma-separated ICAO codes (default: us)')
-    parser.add_argument("--products", default="metar",
+    parser.add_argument("--products", default=None,  # None: not given (metar); --v1 refuses it when given
                         help='"all" or comma-separated products: metar, hf, datis, cli, dsm, forecast, direct '
                              "(default: metar)")
     parser.add_argument("--rules", default=None,
@@ -44,6 +46,11 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _run_v1(args: argparse.Namespace, token: str) -> None:
+    given = [name for name, value in zip(V2_ONLY_OPTIONS, (args.stations, args.products, args.rules, args.no_snapshot))
+             if value not in (None, False)]
+    if given:  # never drop them silently and stream other stations
+        sys.exit(f"mobs-ws: {', '.join(given)} {'is a /v2/ws option' if len(given) == 1 else 'are /v2/ws options'}: "
+                 "the legacy socket takes mobs-ws --v1 --airports <ICAO,...>, or drop --v1 for /v2/ws")
     airports = [part.strip() for part in (args.airports or "KNYC,KLGA").split(",") if part.strip()]
     url = args.url or os.environ.get("MOBS_WS_URL", DEFAULT_URL)
     client = MetarClient(airports, token=token, url=url, on_record=_print)
@@ -59,6 +66,10 @@ def _run_v2(args: argparse.Namespace, token: str) -> None:
     if args.airports is not None:  # a pre-0.23.0 command line: never switch sockets behind the user's back
         sys.exit("mobs-ws: --airports is for the legacy socket: add --v1 to keep /v1/ws/metar, or use --stations "
                  "for /v2/ws (the default from 0.23.0)")
+    if args.url is None and not os.environ.get("MOBS_V2_URL") and os.environ.get("MOBS_WS_URL"):
+        # MOBS_WS_URL names a legacy socket: never send its key to wss://mobs.ws/v2/ws instead
+        sys.exit("mobs-ws: MOBS_WS_URL is for the legacy socket: add --v1 to keep /v1/ws/metar, or set MOBS_V2_URL "
+                 "(or --url) for /v2/ws (the default from 0.23.0)")
     url = args.url or os.environ.get("MOBS_V2_URL", DEFAULT_V2_URL)
     snapshot = not args.no_snapshot
     try:
@@ -66,7 +77,8 @@ def _run_v2(args: argparse.Namespace, token: str) -> None:
             rules = json.loads(args.rules)
             subscription: dict = {"rules": rules}
         else:
-            subscription = {"stations": normalize_stations(args.stations), "products": normalize_products(args.products)}
+            subscription = {"stations": normalize_stations("us" if args.stations is None else args.stations),
+                            "products": normalize_products("metar" if args.products is None else args.products)}
         client = MobsClient(**subscription, token=token, url=url, snapshot=snapshot,
                             on_event=_print, on_snapshot=_print, on_snapshot_end=_print, on_notice=_print,
                             on_error=_print, on_subscribed=_print, on_unsubscribed=_print)

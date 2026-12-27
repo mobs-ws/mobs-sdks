@@ -6,7 +6,8 @@ integrations.
 
 Requires Python 3.11+. The only runtime dependency is `websockets`; the REST and file calls use urllib from the
 standard library. The API key is never embedded: pass it in, or set `MOBS_TOKEN`. The client sends it in the
-`Authorization: Bearer` header and never logs it.
+`Authorization: Bearer` header and never logs it: both WebSocket clients (`MobsClient` and `MetarClient`) give
+`websockets` the `mobs_ws.wire` logger, whose DEBUG handshake lines show `Bearer [redacted]` and `token=[redacted]`.
 
 ```bash
 pip install "mobs-ws>=0.23.0"
@@ -46,7 +47,10 @@ mobs-ws --rules '[{"stations": "us", "products": ["metar"]}, {"stations": ["CYYZ
 mobs-ws --v1 --airports KNYC,KLGA   # the legacy /v1/ws/metar socket
 ```
 
-`--url` (or `MOBS_V2_URL`) points it at another server; with `--v1`, `--url` or `MOBS_WS_URL`.
+`--url` (or `MOBS_V2_URL`) points it at another server; with `--v1`, `--url` or `MOBS_WS_URL`. A bare `mobs-ws`
+streams `/v2/ws` (`us`, `metar`). The command never switches sockets on its own: without `--v1`, `--airports` is an
+error, and so is `MOBS_WS_URL` unless `--url` or `MOBS_V2_URL` is set; with `--v1`, the `/v2/ws` options
+(`--stations`, `--products`, `--rules`, `--no-snapshot`) are an error.
 
 ## Subscriptions
 
@@ -146,7 +150,8 @@ settlement source. Forecast records carry an `attribution` line: show it whereve
 `MobsRefusedError` has `status` (HTTP), `close_code`, `code`, `message`, `body`, `plan`, `upgrade_url`,
 `legacy_ws` and `is_legacy_key`. `client.last_refusal` keeps the last handshake refusal and `client.legacy_ws` is
 `"/v1/ws/metar"` when it said the key only has the legacy socket. For a grandfathered Sandbox key, `message` names
-`MetarClient` (command line: `mobs-ws --v1`) and then quotes the server's text, which `body["message"]` keeps as sent.
+`MetarClient` (command line: `mobs-ws --v1 --airports <ICAO,...>`) and then quotes the server's text, which
+`body["message"]` keeps as sent.
 
 ```python
 from mobs_ws import MobsClient, MobsRefusedError
@@ -195,7 +200,7 @@ except RateLimitedError as exc:
 | `datis(airports, types=)`, `datis_latest(airports, types=)`, `datis_history(airport, type=, hours=)` | `GET /v1/datis`, `/v1/datis/latest`, `/v1/datis/history` | Core (US), Core+ |
 | `forecast_latest(airports or platform=, models=, detail=)`, `forecast_station(icao)`, `forecast_history(icao, model=, limit=, before=)` | `GET /v1/forecast/latest`, `/v1/forecast/{icao}`, `/v1/forecast/{icao}/runs` | Core (US), Core+ |
 | `forecast_runs(etag=)`, `platforms(name=None)`, `health(etag=)`, `health_history(days=)`, `status()`, `stations()` | `GET /v1/forecast/runs`, `/v1/platforms[/{name}]`, `/v1/health`, `/v1/health/history`, `/v1/status`, `/v1/stations` | Public |
-| `request(path, params, etag=, head=)` | Any other `GET` or `HEAD` | |
+| `request(path, params, etag=, head=)` | Any other `GET` or `HEAD` on `base_url` (`path` starts with a single `/`, for example `/v1/status`; anything else raises `ValueError`) | |
 
 Files come back as `Document` (`status`, `data`, `etag`, `not_modified`, `generated_at`, `snapshot_age_s`,
 `headers`) or `HistoryDay` (`records`, `etag`, `not_modified`); a history line is the `/v2/ws` event envelope plus

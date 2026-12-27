@@ -169,6 +169,15 @@ def _http_base(base_url: str) -> str:
     return f"{scheme}://{parts.netloc}"
 
 
+def _check_path(path: Any) -> None:
+    """A path on ``base_url``: it starts with one ``/``. ``.evil.com/x``, ``@evil.com/x``, ``//evil.com/x`` (and
+    backslash or control-character variants) would send the key to another host, so they raise ValueError."""
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        raise ValueError('path must start with a single "/", for example "/v1/status"')
+    if "\\" in path or any(ord(char) < 0x21 or ord(char) == 0x7F for char in path):
+        raise ValueError("path must not contain a backslash, a space or a control character")
+
+
 def _icaos(airports: Any, *, limit: int = MAX_AIRPORTS, name: str = "airports") -> str:
     items = [airports] if isinstance(airports, str) else list(airports or [])
     codes: list[str] = []
@@ -273,8 +282,12 @@ class MobsREST:
     def _open(self, path: str, params: dict | None = None, *, etag: str | None = None, auth: bool = True,
               method: str = "GET") -> tuple[int, Any, Any]:
         """Open a request: ``(status, headers, response)``; ``response`` is None on 304. Raises ``http_error``."""
+        _check_path(path)
         query = urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v is not None})
         target = self.base_url + path + (f"?{query}" if query else "")
+        parts = urllib.parse.urlsplit(target)
+        if f"{parts.scheme}://{parts.netloc}" != self.base_url:  # belt and braces: the key only goes to base_url
+            raise ValueError(f"path must stay on {self.base_url}")
         request = urllib.request.Request(target, method=method)
         request.add_header("User-Agent", USER_AGENT)
         request.add_header("Accept-Encoding", "gzip")

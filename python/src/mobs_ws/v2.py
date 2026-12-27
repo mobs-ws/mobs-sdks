@@ -30,6 +30,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidSta
 
 from mobs_ws._version import __version__
 from mobs_ws.client import (
+    _RedactKey,  # noqa: F401 - kept importable from here
     merge_cli,
     merge_datis,
     merge_early,
@@ -40,26 +41,10 @@ from mobs_ws.client import (
     refusal_info,
     resolve_token,
     retry_wait,
+    wire_log,  # the websockets library's own messages, shared with MetarClient: the key and token= are redacted
 )
 
 log = logging.getLogger("mobs_ws")
-
-
-class _RedactKey(logging.Filter):
-    """``websockets`` logs the handshake headers at DEBUG level: the ``Authorization`` value never reaches a log."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        args = record.args
-        if isinstance(args, tuple) and any(isinstance(a, str) and "bearer " in a.lower() for a in args):
-            record.args = tuple("Bearer [redacted]" if isinstance(a, str) and "bearer " in a.lower() else a
-                                for a in args)
-        elif isinstance(record.msg, str) and "bearer " in record.msg.lower():
-            record.msg = re.sub(r"(?i)bearer\s+\S+", "Bearer [redacted]", record.msg)
-        return True
-
-
-wire_log = logging.getLogger("mobs_ws.wire")  # the websockets library's own messages for MobsClient sockets
-wire_log.addFilter(_RedactKey())
 
 DEFAULT_V2_URL = "wss://mobs.ws/v2/ws"
 LEGACY_WS_PATH = "/v1/ws/metar"
@@ -171,7 +156,7 @@ def is_legacy_refusal(value: Any) -> bool:
     return code == "websocket_not_in_plan" and body.get("plan") == "sandbox"
 
 
-LEGACY_KEY_ADVICE = "Use mobs_ws.MetarClient (command line: mobs-ws --v1)."
+LEGACY_KEY_ADVICE = "Use mobs_ws.MetarClient (command line: mobs-ws --v1 --airports <ICAO,...>)."
 
 
 def _legacy_key_message(body: dict, server_message: Any) -> str:

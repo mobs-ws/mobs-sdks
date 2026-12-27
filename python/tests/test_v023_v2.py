@@ -807,6 +807,70 @@ def test_4403_after_a_plan_error_frame_stops(caplog):
     assert "Authorization" not in caplog.text or "Bearer [redacted]" in caplog.text
 
 
+UNAUTHORIZED = [(401, {}, {"error": "unauthorized", "message": "API key not recognized."})]
+
+
+def _wire_text(caplog) -> str:
+    return "\n".join(f"{r.name} {r.getMessage()}" for r in caplog.records)
+
+
+@pytest.mark.parametrize("query", ["", f"?token={TOKEN}"])
+def test_the_legacy_client_never_logs_the_key_at_debug(caplog, query):
+    # MetarClient (mobs-ws --v1) uses the same redacting logger as MobsClient: every logger is captured at DEBUG,
+    # so the websockets library's default "websockets.client" logger would show up here too.
+    async def go():
+        server, port, hits = await _http_server(UNAUTHORIZED)
+        try:
+            client = mobs_ws.MetarClient(["KNYC"], token=TOKEN, url=f"ws://127.0.0.1:{port}/v1/ws/metar{query}")
+            await asyncio.wait_for(client.run_forever(), 5)  # 401: stops without a retry
+        finally:
+            server.close()
+        return client, hits
+
+    caplog.set_level(logging.DEBUG)
+    client, hits = asyncio.run(go())
+    assert len(hits) == 1 and client.last_refusal["status"] == 401  # behavior unchanged: refused once, then stops
+    text = _wire_text(caplog)
+    assert "mobs_ws.wire" in text and "websockets.client" not in text
+    assert "> GET /v1/ws/metar" in text and "Bearer [redacted]" in text
+    assert TOKEN not in text and TOKEN not in caplog.text
+    if query:
+        assert "token=[redacted]" in text
+
+
+def test_a_token_in_the_v2_url_is_redacted_in_debug_logs(caplog):
+    async def go():
+        server, port, hits = await _http_server(UNAUTHORIZED)
+        try:
+            client = MobsClient("us", "metar", token=TOKEN, url=f"ws://127.0.0.1:{port}/v2/ws?token={TOKEN}")
+            with pytest.raises(MobsRefusedError):
+                await asyncio.wait_for(client.run_forever(), 5)
+        finally:
+            server.close()
+        return hits
+
+    caplog.set_level(logging.DEBUG)
+    assert len(asyncio.run(go())) == 1
+    text = _wire_text(caplog)
+    assert "> GET /v2/ws?token=[redacted]" in text and "Bearer [redacted]" in text
+    assert TOKEN not in text and TOKEN not in caplog.text
+
+
+def test_the_redaction_filter_covers_header_and_query_forms(caplog):
+    caplog.set_level(logging.DEBUG, logger="mobs_ws.wire")
+    wire = logging.getLogger("mobs_ws.wire")
+    wire.debug("> GET %s HTTP/1.1", f"/v1/ws/metar?airports=KNYC&token={TOKEN}&snapshot=true")
+    wire.debug("> %s: %s", "Authorization", f"Bearer {TOKEN}")
+    wire.debug("> Authorization: bearer %s", TOKEN)
+    wire.debug("url %(url)s", {"url": f"wss://host/v2/ws?TOKEN={TOKEN}#x"})
+    wire.debug("100% plain text, nothing to redact")
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages == ["> GET /v1/ws/metar?airports=KNYC&token=[redacted]&snapshot=true HTTP/1.1",
+                        "> Authorization: Bearer [redacted]", "> Authorization: Bearer [redacted]",
+                        "url wss://host/v2/ws?TOKEN=[redacted]#x", "100% plain text, nothing to redact"]
+    assert TOKEN not in caplog.text and v2mod.wire_log is mobs_ws.client.wire_log
+
+
 def test_4403_after_a_sandbox_error_frame_names_the_v1_client():
     # The server's grant re-read: a key that became a grandfathered Sandbox key gets the handshake body as an
     # error frame (no id), then 4403.

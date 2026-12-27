@@ -6,6 +6,7 @@ import gzip
 import json
 import threading
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -260,6 +261,26 @@ def test_the_key_is_a_header_only_and_never_follows_a_redirect(server, monkeypat
         MobsREST(base_url="mobs.ws")
 
 
+def test_request_paths_cannot_leave_the_base_url(server, monkeypatch):
+    rest = MobsREST(TOKEN, base_url=server.url)
+    opened: list[str] = []
+
+    def no_network(request, *a, **k):  # a bad path must fail before anything is sent anywhere
+        opened.append(request.full_url)
+        raise AssertionError(f"request sent to {request.full_url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", no_network)
+    for bad in (".evil.example/x", "@evil.example/x", "//evil.example/x", "///evil.example/x", "/\\evil.example/x",
+                "\\\\evil.example/x", "\\/evil.example/x", "/\t/evil.example/x", "/\n/evil.example/x", "/ x",
+                "evil.example/x", "https://evil.example/x", "", None, b"/v1/status"):
+        with pytest.raises(ValueError):
+            rest.request(bad)
+    assert opened == []
+    monkeypatch.undo()
+    assert rest.request("/v1/status").data == {"state": "ok"} and rest.request("/v1/status", head=True).status == 200
+    assert server.seen and all(r["path"] == "/v1/status" for r in server.seen)
+
+
 # ---- the mobs-ws command -----------------------------------------------------------------------------------------
 
 
@@ -277,6 +298,7 @@ def test_the_command_uses_v2_and_points_a_legacy_key_at_v1(monkeypatch):
     message = str(info.value.code)
     assert "websocket_not_in_plan" in message and TOKEN not in message
     assert message.count("MetarClient") == 1 and message.count("--v1") == 1  # the pointer is printed once
+    assert "mobs-ws --v1 --airports <ICAO,...>" in message  # --v1 alone would stream KNYC/KLGA
     assert sandbox["message"] in message  # the server's own text is kept
     assert srv.seen[0]["path"] == "/v2/ws" and srv.seen[0]["headers"]["Authorization"] == f"Bearer {TOKEN}"
 
@@ -333,10 +355,12 @@ def test_the_command_prints_the_v1_pointer_once_for_any_sandbox_refusal(monkeypa
 
     monkeypatch.setattr(cli, "MobsClient", FakeV2)
     monkeypatch.setenv("MOBS_TOKEN", TOKEN)
+    monkeypatch.delenv("MOBS_WS_URL", raising=False)
     with pytest.raises(SystemExit) as info:
         cli.main(["--stations", "KNYC"])
     message = str(info.value.code)
     assert message.count("MetarClient") == 1 and message.count("--v1") == 1 and SANDBOX_FRAME["message"] in message
+    assert "mobs-ws --v1 --airports <ICAO,...>" in message
 
 
 def test_the_command_runs_the_legacy_client_only_with_v1(monkeypatch):
@@ -367,3 +391,80 @@ def test_the_command_runs_the_legacy_client_only_with_v1(monkeypatch):
     with pytest.raises(SystemExit) as info:  # a 0.22 command line is not moved to /v2/ws silently
         cli.main(["--airports", "KNYC"])
     assert "--v1" in str(info.value.code)
+
+
+def _fake_clients(monkeypatch) -> tuple[list[dict], list[dict]]:
+    legacy: list[dict] = []
+    v2: list[dict] = []
+
+    class FakeLegacy:
+        def __init__(self, airports, **kw):
+            legacy.append({"airports": airports, **kw})
+            self.last_refusal = None
+            self.last_error = None
+
+        async def run_forever(self):
+            return None
+
+    class FakeV2:
+        def __init__(self, *a, **kw):
+            v2.append(kw)
+            self.on_hello = None
+
+        async def run_forever(self):
+            return None
+
+    monkeypatch.setattr(cli, "MetarClient", FakeLegacy)
+    monkeypatch.setattr(cli, "MobsClient", FakeV2)
+    monkeypatch.setenv("MOBS_TOKEN", TOKEN)
+    for name in ("MOBS_WS_URL", "MOBS_V2_URL"):
+        monkeypatch.delenv(name, raising=False)
+    return legacy, v2
+
+
+@pytest.mark.parametrize("extra, named", [
+    (["--stations", "KORD"], ["--stations"]),
+    (["--products", "metar"], ["--products"]),
+    (["--stations", "us"], ["--stations"]),  # the v2 default, given explicitly, is still refused
+    (["--rules", '[{"stations": "us", "products": ["metar"]}]'], ["--rules"]),
+    (["--no-snapshot"], ["--no-snapshot"]),
+    (["--airports", "KORD", "--stations", "KORD", "--products", "hf", "--no-snapshot"],
+     ["--stations", "--products", "--no-snapshot"]),
+])
+def test_v1_refuses_the_v2_options_instead_of_dropping_them(monkeypatch, extra, named):
+    legacy, v2 = _fake_clients(monkeypatch)
+    with pytest.raises(SystemExit) as info:
+        cli.main(["--v1", *extra])
+    message = str(info.value.code)
+    assert all(option in message for option in named) and "mobs-ws --v1 --airports <ICAO,...>" in message
+    assert legacy == [] and v2 == [] and TOKEN not in message  # no socket of either kind was started
+
+
+def test_the_v2_defaults_apply_only_when_the_options_are_not_given(monkeypatch):
+    legacy, v2 = _fake_clients(monkeypatch)
+    cli.main([])
+    assert v2[0]["stations"] == "us" and v2[0]["products"] == ["metar"] and v2[0]["snapshot"] is True
+    assert v2[0]["url"] == "wss://mobs.ws/v2/ws"
+    cli.main(["--stations", "KORD", "--products", "hf"])
+    assert v2[1]["stations"] == ["KORD"] and v2[1]["products"] == ["hf"]
+    cli.main(["--v1", "--airports", "KORD"])
+    cli.main(["--v1"])
+    assert [made["airports"] for made in legacy] == [["KORD"], ["KNYC", "KLGA"]]
+
+
+def test_mobs_ws_url_without_v1_is_not_moved_to_v2(monkeypatch):
+    legacy, v2 = _fake_clients(monkeypatch)
+    monkeypatch.setenv("MOBS_WS_URL", "ws://127.0.0.1:9/v1/ws/metar")
+    for argv in ([], ["--stations", "KNYC"]):
+        with pytest.raises(SystemExit) as info:
+            cli.main(argv)
+        message = str(info.value.code)
+        assert "MOBS_WS_URL" in message and "--v1" in message and "MOBS_V2_URL" in message and TOKEN not in message
+    assert v2 == [] and legacy == []
+    cli.main(["--v1", "--airports", "KNYC"])  # --v1 keeps using it
+    assert legacy[0]["url"] == "ws://127.0.0.1:9/v1/ws/metar"
+    cli.main(["--url", "ws://127.0.0.1:9/v2/ws"])  # an explicit v2 address wins
+    assert v2[0]["url"] == "ws://127.0.0.1:9/v2/ws"
+    monkeypatch.setenv("MOBS_V2_URL", "ws://127.0.0.1:8/v2/ws")
+    cli.main([])
+    assert v2[1]["url"] == "ws://127.0.0.1:8/v2/ws"

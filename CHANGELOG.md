@@ -4,8 +4,8 @@ The official client is the Python package `mobs-ws` on PyPI. There is no JS pack
 
 ## 0.23.0 (Python only)
 
-`/v2/ws` is the default. `MetarClient` (`/v1/ws/metar`) is unchanged; nothing moves to `/v2/ws` until your code or
-command line does.
+`/v2/ws` is the default. `MetarClient` (`/v1/ws/metar`) is unchanged, so code that uses it stays on
+`/v1/ws/metar`. The `mobs-ws` command changed: a bare `mobs-ws` now uses `/v2/ws` (see "Command line" below).
 
 - **New: `MobsClient`** (`mobs_ws.v2`, `wss://mobs.ws/v2/ws`, protocol 2). `hello`; `subscribe` and `unsubscribe`
   with `stations` (`"us"`, `"all"`, ICAO codes), `products` (`"all"` or `metar`, `hf`, `datis`, `cli`, `dsm`,
@@ -29,10 +29,13 @@ command line does.
   `key_limit`, `forbidden`), `410`, `422`, a `4403` close, or a `404` from a server that never sent `hello` (no
   `/v2/ws` there). A grandfathered Sandbox key is refused with the same `websocket_not_in_plan` code as Trial, but its
   body carries `legacy_ws: "/v1/ws/metar"`: `MobsRefusedError.is_legacy_key` and `is_legacy_refusal()` tell them
-  apart, and the error's message names `MetarClient` (`mobs-ws --v1`) before the server's text (handshake refusal
-  or `4403` close). There is no automatic fallback to `/v1/ws/metar`, and the SDK never holds both sockets.
-- **The key:** sent only in the `Authorization: Bearer` header. `MobsClient` gives `websockets` its own logger
-  (`mobs_ws.wire`) with a filter that removes the header value from DEBUG handshake logs.
+  apart, and the error's message names `MetarClient` (`mobs-ws --v1 --airports <ICAO,...>`) before the server's
+  text (handshake refusal or `4403` close). There is no automatic fallback to `/v1/ws/metar`, and the SDK never
+  holds both sockets.
+- **The key:** sent only in the `Authorization: Bearer` header. `MobsClient` and now `MetarClient` give
+  `websockets` the same logger (`mobs_ws.wire`, where `MetarClient` used the library's default `websockets.client`)
+  with a filter that replaces the header value and any `token=` value in the logged request line with `[redacted]`,
+  so DEBUG handshake logs never show the key. `MetarClient` is otherwise unchanged.
 - **New: `MobsREST`** (`mobs_ws.rest`): the snapshot files (`/v1/snapshots/observations.json`,
   `/v1/snapshots/forecasts.json`, with `ETag` / `304`), the history index and day files (`/v1/history`,
   `/v1/history/{product}/{day}.ndjson`, gzip, `stations=` and `models=` filters, streamed with `iter_history_day`;
@@ -43,12 +46,18 @@ command line does.
   refusals raise `PlanError` (`plan_required`, `snapshot_only`, `not_in_plan`, `history_not_in_plan` with `days` and
   `oldest`, `key_limit`, ...), `429` raises `RateLimitedError` with `retry_after_s`, `410` raises `RetiredError`;
   all are `MobsHTTPError`. `RETIRED_ROUTES` lists `/v1/ws`, `/v1/latest`, `/v1/latency` and
-  `POST /v1/account/trial`. The 0.19 to 0.22 REST helpers are unchanged.
+  `POST /v1/account/trial`. `request(path)` only takes a path on `base_url` (a single leading `/`): `.host/x`,
+  `@host/x`, `//host/x`, a backslash or a control character raise `ValueError` before anything is sent, so the key
+  never goes to another host. The 0.19 to 0.22 REST helpers are unchanged.
 - **Command line:** `mobs-ws` streams `/v2/ws` frames as JSON lines (`--stations`, `--products`, `--rules`,
   `--no-snapshot`, `--url` or `MOBS_V2_URL`). `mobs-ws --v1 --airports ...` runs `MetarClient` (`--url` or
-  `MOBS_WS_URL`) and now prints its records. **Changed:** `--airports` without `--v1` is an error that names both
-  options, so a 0.22 command line is never moved to `/v2/ws` silently. A refused key exits with the server's reason;
-  a Sandbox key is pointed at `--v1`.
+  `MOBS_WS_URL`) and now prints its records. **Changed:** a bare `mobs-ws` now uses `/v2/ws` (`us` stations,
+  `metar`); in 0.22 it streamed KNYC and KLGA from `/v1/ws/metar`. Add `--v1` to keep the legacy socket. Two 0.22
+  command lines stop with a message that names `--v1` instead of moving to `/v2/ws`: `--airports` without `--v1`,
+  and `MOBS_WS_URL` set without `--v1` when neither `--url` nor `MOBS_V2_URL` is set (so a key set up for that
+  address is not sent to `wss://mobs.ws/v2/ws`). With `--v1`, the `/v2/ws` options (`--stations`, `--products`,
+  `--rules`, `--no-snapshot`) are an error instead of being ignored. A refused key exits with the server's reason;
+  a Sandbox key is pointed at `mobs-ws --v1 --airports <ICAO,...>`.
 - **Docs:** the README is organized around `/v2/ws`, with a migration guide from `MetarClient` and the legacy
   client's documentation unchanged under "Legacy". `MobsHTTPError` gains `retry_after_s` (None from the older
   helpers).
